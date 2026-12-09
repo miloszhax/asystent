@@ -656,8 +656,9 @@ class App:
             ok = messagebox.askyesno("Asystent prosi o zgodę", f"{action}\n\nPowód: {reason}\n\nCzy mogę to zrobić?",
                                      parent=self.root)
             self.root.attributes("-topmost", False)
-            if self.var_hide.get() and self.busy.is_set() and not self.conversation:
+            if getattr(self, "_hidden_for_screen", False):
                 self.root.iconify()
+                self.root.update()
             return ok
 
         ok = self._call_ui_and_wait(ask)
@@ -689,8 +690,8 @@ class App:
         self.busy.set()
         self.current_agent = agent
         self._update_status()
-        if self.var_hide.get() and agent.computer and not self.conversation:
-            self.root.iconify()
+        speak = speak or self.var_speak.get()  # zmienne okna czytamy tu, w wątku okna
+        log_reply = log_reply and self.var_log_conv.get()
 
         def work():
             reply = ""
@@ -702,9 +703,9 @@ class App:
                 self.busy.clear()
                 self.current_agent = None
                 self._on_ui(self._job_finished)
-                if reply and self.speaker and (self.var_speak.get() or speak):
+                if reply and self.speaker and speak:
                     self.speaker.say(reply)
-                if reply and log_reply and self.var_log_conv.get():
+                if reply and log_reply:
                     self._log_conv("Asystent", reply)
                 self._on_ui(self.refresh_notes)
                 self._on_ui(self.refresh_tasks)
@@ -713,10 +714,29 @@ class App:
 
         threading.Thread(target=work, daemon=True).start()
 
+    def screen_needed(self):
+        """Wołane przez asystenta tuż przed zrzutem ekranu lub kliknięciem: chowamy okno,
+        żeby nie zasłaniało ekranu. Wraca samo po zakończeniu polecenia."""
+        def hide():  # wykonywane w wątku okna (zmienne tkinter tylko tam)
+            if not self.var_hide.get() or getattr(self, "_hidden_for_screen", False):
+                return False
+            self._hidden_for_screen = True
+            self.root.iconify()
+            self.root.update()
+            return True
+
+        if self._call_ui_and_wait(hide):
+            import time
+
+            time.sleep(0.4)  # animacja minimalizowania
+
     def _job_finished(self):
         self._update_status()
-        self.root.deiconify()
-        self.root.lift()
+        if getattr(self, "_hidden_for_screen", False):
+            self._hidden_for_screen = False
+            self.root.deiconify()
+            self.root.lift()
+            self.root.focus_force()
 
     def stop(self):
         if self.current_agent:

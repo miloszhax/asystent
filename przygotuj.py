@@ -271,6 +271,16 @@ def main() -> int:
         model = env.get("ASYSTENT_MODEL") or "qwen3-vl:8b"
         if not ensure_model(model):
             return 1
+        try:
+            sys.path.insert(0, str(ROOT))
+            from asystent.ollama_util import ensure_ctx_model
+
+            ctx = int(env.get("ASYSTENT_KONTEKST") or 16384)
+            name = ensure_ctx_model(model, ctx)
+            if name != model:
+                say(f"Model z większą pamięcią rozmowy gotowy ({ctx} tokenów).")
+        except Exception as e:
+            say(f"Uwaga: nie udało się ustawić większego kontekstu ({e}).")
     elif provider == "gemini" and not env.get("GEMINI_API_KEY"):
         say("BŁĄD: wybrano Gemini, ale w pliku .env brakuje GEMINI_API_KEY.")
         return 1

@@ -41,6 +41,8 @@ BASE_URL = os.environ.get("ASYSTENT_BASE_URL") or {
 }.get(PROVIDER, "")
 API_KEY = (os.environ.get("ASYSTENT_API_KEY") or
            (os.environ.get("GEMINI_API_KEY") if PROVIDER == "gemini" else None) or "ollama")
+# Ollama: ile tokenów kontekstu (domyślnie Ollama daje tylko 4096, za mało na zrzut ekranu)
+OLLAMA_CONTEXT = int(os.environ.get("ASYSTENT_KONTEKST", "16384"))
 # Numerowane ramki wokół przycisków na zrzucie (pomaga słabszym modelom trafiać)
 UI_MARKS = _bool("ASYSTENT_NUMERUJ_ELEMENTY", True)
 # Poziom wysiłku: low / medium / high / xhigh / max

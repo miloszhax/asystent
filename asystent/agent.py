@@ -217,6 +217,7 @@ class Agent:
                                     "is_error": True, "content": COMPUTER_HALT_TEXT})
                     continue
                 self.ui.log(describe_action(b.name, inp), "action")
+                getattr(self.ui, "screen_needed", lambda: None)()
                 try:
                     content = self.computer.run(b.name, inp) if self.computer else None
                     if content is None:

@@ -80,10 +80,15 @@ class LocalAgent:
         self.unattended = unattended
         self.allow_risky = allow_risky
         self.stop_event = threading.Event()
+        self.model = config.MODEL
         if client is None:
             from openai import OpenAI
 
             client = OpenAI(base_url=config.BASE_URL, api_key=config.API_KEY, timeout=600)
+            if config.PROVIDER == "ollama":
+                from .ollama_util import ensure_ctx_model
+
+                self.model = ensure_ctx_model(config.MODEL, config.OLLAMA_CONTEXT)
         self.client = client
         self.computer: Computer | None = None
         if config.ALLOW_COMPUTER:
@@ -186,7 +191,7 @@ class LocalAgent:
             for _ in range(config.MAX_STEPS):
                 if self.stop_event.is_set():
                     raise StoppedByUser()
-                resp = self.client.chat.completions.create(model=config.MODEL, messages=self.messages,
+                resp = self.client.chat.completions.create(model=self.model, messages=self.messages,
                                                            tools=self.tools)
                 msg = resp.choices[0].message
                 text = (msg.content or "").strip()
@@ -216,6 +221,11 @@ class LocalAgent:
                             f"Model pobierzesz poleceniem: ollama pull {config.MODEL}", "error")
             elif name == "NotFoundError" and config.PROVIDER == "ollama":
                 self.ui.log(f"Brak modelu {config.MODEL}. Pobierz go: ollama pull {config.MODEL}", "error")
+            elif "context size" in str(e) or "context length" in str(e):
+                self.ui.log("Model ma za mały kontekst. Uruchom ponownie start.bat albo zwiększ ASYSTENT_KONTEKST "
+                            "w pliku .env (np. 32768). Zaczynam nową rozmowę.", "error")
+                self.reset()
+                return last_text
             elif name == "RateLimitError":
                 self.ui.log("Wyczerpany darmowy limit zapytań. Spróbuj później.", "error")
             else:
@@ -251,6 +261,7 @@ class LocalAgent:
                         if name in {t["name"] for t in SCREEN_TOOLS}:
                             if not self.computer:
                                 raise RuntimeError("Sterowanie komputerem jest wyłączone")
+                            getattr(self.ui, "screen_needed", lambda: None)()
                             result, image = self._run_screen_tool(name, args)
                             if image:
                                 images.append(image)
