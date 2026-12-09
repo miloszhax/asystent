@@ -1,41 +1,112 @@
-"""Okno aplikacji (tkinter): czat, notatki, rozmowa głosowa, dyktowanie, zadania."""
+"""Okno aplikacji w stylu Windows 11: menu boczne, strona startowa z kafelkami, jasny/ciemny motyw.
+
+Strony: Start (kafelki), Czat, Notatki, Zadania, Ustawienia.
+"""
 from __future__ import annotations
 
+import json
 import queue
+import sys
 import threading
 import tkinter as tk
+import tkinter.font as tkfont
 from datetime import datetime
-from tkinter import messagebox, scrolledtext, ttk
+from tkinter import messagebox, ttk
 
 from . import config, notes, scheduler
 from .local_agent import create_agent
 
-COLORS = {"user": "#1a4d8f", "assistant": "#111111", "action": "#777777", "info": "#2e7d32", "error": "#c62828"}
+PREFS_FILE = config.DATA_DIR / "ustawienia_okna.json"
+
+# Kolory w stylu Windows 11 (Fluent)
+THEMES = {
+    "dark": {"bg": "#202020", "nav": "#1c1c1c", "card": "#2b2b2b", "text": "#ffffff", "sub": "#c5c5c5",
+             "muted": "#9a9a9a", "border": "#3a3a3a", "accent": "#4cc2ff", "sel": "#2d2d2d", "listsel": "#3a3f45",
+             "user": "#99ebff", "error": "#ff99a4", "ok": "#6ccb5f"},
+    "light": {"bg": "#f3f3f3", "nav": "#ebebeb", "card": "#fbfbfb", "text": "#1a1a1a", "sub": "#5d5d5d",
+              "muted": "#8a8a8a", "border": "#e5e5e5", "accent": "#005fb8", "sel": "#dcdcdc", "listsel": "#d6e6f5",
+              "user": "#005fb8", "error": "#c42b1c", "ok": "#0f7b0f"},
+}
+# Kafelki: (klucz, ikona Segoe Fluent/MDL2, ikona zapasowa, tytuł, opis, kolor)
+TILES = [
+    ("chat", "", "💬", "Czat", "Napisz polecenie", "#0078d4"),
+    ("voice", "", "🎙", "Rozmowa", "Mów, odpowiem na głos", "#107c10"),
+    ("notes", "", "📝", "Notatki", "Pisz i przeglądaj", "#ca5010"),
+    ("dictate", "", "✎", "Dyktowanie", "Mowa → notatka", "#8764b8"),
+    ("tasks", "", "⏰", "Zadania", "Zaplanowane na później", "#038387"),
+    ("settings", "", "⚙", "Ustawienia", "Głos, motyw, bezpieczeństwo", "#5d5a58"),
+]
+NAV = [("home", "", "⌂", "Start"), ("chat", "", "💬", "Czat"), ("notes", "", "📝", "Notatki"),
+       ("tasks", "", "⏰", "Zadania"), ("settings", "", "⚙", "Ustawienia")]
+
+
+def _lighten(hex_color: str, amount: float = 0.12) -> str:
+    r, g, b = (int(hex_color[i:i + 2], 16) for i in (1, 3, 5))
+    r, g, b = (int(c + (255 - c) * amount) for c in (r, g, b))
+    return f"#{r:02x}{g:02x}{b:02x}"
+
+
+def system_prefers_dark() -> bool:
+    if sys.platform != "win32":
+        return True
+    try:
+        import winreg
+
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                             r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+        return winreg.QueryValueEx(key, "AppsUseLightTheme")[0] == 0
+    except OSError:
+        return False
+
+
+def load_prefs() -> dict:
+    try:
+        return json.loads(PREFS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_prefs(prefs: dict) -> None:
+    try:
+        PREFS_FILE.write_text(json.dumps(prefs, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
+        pass
 
 
 class App:
     def __init__(self):
         self.root = tk.Tk()
         self.root.title("Asystent")
-        self.root.geometry("560x720")
+        self.root.geometry("980x680")
+        self.root.minsize(760, 520)
         self.root.report_callback_exception = self._on_tk_error
         self.ui_q: queue.Queue = queue.Queue()
         self.busy = threading.Event()
         self.current_agent = None
+        self.prefs = load_prefs()
 
-        self.var_speak = tk.BooleanVar(value=config.SPEAK_REPLIES)
-        self.var_supervise = tk.BooleanVar(value=config.CONFIRM_ALL_ACTIONS)
-        self.var_hide = tk.BooleanVar(value=True)
-        self.var_log_conv = tk.BooleanVar(value=True)
-        self.listener = None          # ciągłe słuchanie (rozmowa / dyktowanie)
-        self.conversation = False     # tryb rozmowy głosowej
-        self.dictating = False        # tryb dyktowania do notatki
-        self.note_path = None         # otwarta notatka
+        self.var_speak = tk.BooleanVar(value=self.prefs.get("speak", config.SPEAK_REPLIES))
+        self.var_supervise = tk.BooleanVar(value=self.prefs.get("supervise", config.CONFIRM_ALL_ACTIONS))
+        self.var_hide = tk.BooleanVar(value=self.prefs.get("hide", True))
+        self.var_log_conv = tk.BooleanVar(value=self.prefs.get("log_conv", True))
+        self.var_theme = tk.StringVar(value=self.prefs.get("theme", "system"))
+        config.CONFIRM_ALL_ACTIONS = self.var_supervise.get()
+
+        self.listener = None
+        self.conversation = False
+        self.dictating = False
+        self.note_path = None
         self._save_job = None
+        self._notes = []
+        self._tasks = []
+        self.page = None
+        self.has_sv = False
+
+        self._setup_fonts()
+        self._apply_theme(initial=True)
         self._build()
 
         self.agent = create_agent(self)
-        self.root.title(f"Asystent ({config.PROVIDER}: {config.MODEL})")
         self.recorder = None
         self.speaker = None
         if config.VOICE_ENABLED:
@@ -54,97 +125,470 @@ class App:
         self.root.bind("<F10>", lambda e: self.toggle_conversation())
         self.root.bind("<Escape>", lambda e: self.stop())
         self.refresh_notes()
-        self.log("Cześć! Napisz, co mam zrobić, albo włącz 🗣 Rozmowa (F10) i po prostu mów - będę słuchać "
-                 "i odpowiadać na głos. W zakładce Notatki możesz pisać i dyktować (🎤 Dyktuj albo powiedz "
-                 "„zacznij dyktowanie”). Powiedz „zanotuj …”, żeby dopisać coś do notatki. "
+        self.refresh_tasks()
+        self.show_page("home")
+        self.log("Cześć! Napisz, co mam zrobić, albo włącz Rozmowę (F10) i po prostu mów. "
+                 "Powiedz „zanotuj …”, żeby dopisać coś do notatki, albo „zacznij dyktowanie”. "
                  "„Stop” albo Esc zatrzymuje pracę.", "info")
+
+    # =====================================================================
+    # wygląd
+    # =====================================================================
+    def _setup_fonts(self):
+        fams = set(tkfont.families(self.root))
+        base = next((f for f in ("Segoe UI Variable Text", "Segoe UI", "Noto Sans", "DejaVu Sans") if f in fams),
+                    "TkDefaultFont")
+        disp = next((f for f in ("Segoe UI Variable Display", "Segoe UI Semibold", "Segoe UI") if f in fams), base)
+        self.icon_font = next((f for f in ("Segoe Fluent Icons", "Segoe MDL2 Assets") if f in fams), None)
+        self.f_body = (base, 10)
+        self.f_small = (base, 9)
+        self.f_bold = (base, 10, "bold")
+        self.f_title = (disp, 20, "bold")
+        self.f_sub = (disp, 13)
+        self.f_tile = (disp, 13, "bold")
+        self.f_input = (base, 11)
+        self.f_note = (base, 11)
+        for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont"):
+            try:
+                tkfont.nametofont(name).configure(family=base, size=10)
+            except tk.TclError:
+                pass
+
+    def icon(self, mdl2: str, fallback: str) -> str:
+        return mdl2 if self.icon_font else fallback
+
+    def icon_font_of(self, size: int):
+        return (self.icon_font, size) if self.icon_font else (self.f_body[0], size)
+
+    def _theme_name(self) -> str:
+        t = self.var_theme.get()
+        if t == "system":
+            return "dark" if system_prefers_dark() else "light"
+        return "dark" if t == "ciemny" else "light"
+
+    def _apply_theme(self, initial: bool = False):
+        name = self._theme_name()
+        self.c = THEMES[name]
+        try:
+            import sv_ttk  # motyw Sun Valley = wygląd Windows 11
+
+            sv_ttk.set_theme(name)
+            self.has_sv = True
+        except Exception:
+            style = ttk.Style(self.root)
+            if "vista" in style.theme_names():
+                style.theme_use("vista")
+        self.root.configure(bg=self.c["bg"])
+        self._win11_titlebar(name == "dark")
+        style = ttk.Style(self.root)
+        style.configure("Title.TLabel", background=self.c["bg"], foreground=self.c["text"], font=self.f_title)
+        style.configure("Sub.TLabel", background=self.c["bg"], foreground=self.c["sub"], font=self.f_body)
+        style.configure("Status.TLabel", background=self.c["nav"], foreground=self.c["muted"], font=self.f_small)
+        if not initial:
+            self._rebuild()
+
+    def _win11_titlebar(self, dark: bool):
+        if sys.platform != "win32":
+            return
+        try:
+            import ctypes
+
+            self.root.update_idletasks()
+            hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id())
+            val = ctypes.c_int(1 if dark else 0)  # ciemny pasek tytułu
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(val), ctypes.sizeof(val))
+            corner = ctypes.c_int(2)  # zaokrąglone rogi
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(corner), ctypes.sizeof(corner))
+        except Exception:
+            pass
+
+    def _rebuild(self):
+        """Po zmianie motywu budujemy okno od nowa, zachowując treść czatu i notatki."""
+        page = self.page
+        chat_dump = self.chat.dump("1.0", "end-1c", tag=True, text=True)
+        note_text = self.note_text.get("1.0", "end-1c")
+        note_modified = self.note_text.edit_modified()
+        for w in self.root.winfo_children():
+            w.destroy()
+        self.page = None
+        self._build()
+        self.chat.configure(state="normal")
+        tags = []
+        for kind, value, _idx in chat_dump:
+            if kind == "tagon":
+                tags.append(value)
+            elif kind == "tagoff" and value in tags:
+                tags.remove(value)
+            elif kind == "text":
+                self.chat.insert("end", value, tuple(tags))
+        self.chat.configure(state="disabled")
+        self._set_note_text(note_text)
+        self.note_text.edit_modified(note_modified)
+        if self.note_path:
+            self.note_title.configure(text=self.note_path.stem)
+        if self.dictating:
+            self.btn_dict.configure(text="⏺ Zakończ dyktowanie")
+        self.refresh_notes()
+        self.refresh_tasks()
+        self.show_page(page or "home")
+        self._update_status()
+
+    # =====================================================================
+    # budowa okna
+    # =====================================================================
+    def _build(self):
+        c = self.c
+        self.nav = tk.Frame(self.root, bg=c["nav"], width=210)
+        self.nav.pack(side="left", fill="y")
+        self.nav.pack_propagate(False)
+        tk.Label(self.nav, text="Asystent", bg=c["nav"], fg=c["text"], font=self.f_sub, anchor="w",
+                 padx=20, pady=18).pack(fill="x")
+        self.nav_items = {}
+        for key, mdl, fb, label in NAV:
+            self.nav_items[key] = self._nav_item(key, self.icon(mdl, fb), label)
+        tk.Frame(self.nav, bg=c["nav"]).pack(fill="both", expand=True)
+        tk.Label(self.nav, text=f"Model: {config.MODEL}", bg=c["nav"], fg=c["muted"], font=self.f_small,
+                 justify="left", anchor="w", padx=20, pady=14, wraplength=180).pack(fill="x")
+
+        right = tk.Frame(self.root, bg=c["bg"])
+        right.pack(side="left", fill="both", expand=True)
+        self.status = ttk.Label(right, text="Gotowy", style="Status.TLabel", anchor="w", padding=(28, 6))
+        self.status.pack(fill="x", side="bottom")
+        self.content = tk.Frame(right, bg=c["bg"])
+        self.content.pack(fill="both", expand=True, padx=28, pady=(22, 12))
+
+        self.pages = {
+            "home": self._build_home(),
+            "chat": self._build_chat(),
+            "notes": self._build_notes(),
+            "tasks": self._build_tasks(),
+            "settings": self._build_settings(),
+        }
+
+    def _nav_item(self, key, icon, label):
+        c = self.c
+        row = tk.Frame(self.nav, bg=c["nav"], cursor="hand2")
+        row.pack(fill="x", padx=8, pady=1)
+        bar = tk.Frame(row, bg=c["nav"], width=3)
+        bar.pack(side="left", fill="y", pady=9)
+        ic = tk.Label(row, text=icon, bg=c["nav"], fg=c["text"], font=self.icon_font_of(13), width=3)
+        ic.pack(side="left", padx=(6, 2), pady=8)
+        tx = tk.Label(row, text=label, bg=c["nav"], fg=c["text"], font=self.f_body, anchor="w")
+        tx.pack(side="left", fill="x", expand=True)
+        widgets = (row, ic, tx)
+
+        def paint(bg):
+            for w in widgets:
+                w.configure(bg=bg)
+
+        for w in widgets:
+            w.bind("<Button-1>", lambda e: self.show_page(key))
+            w.bind("<Enter>", lambda e: paint(c["sel"]))
+            w.bind("<Leave>", lambda e: paint(c["sel"] if self.page == key else c["nav"]))
+        return {"paint": paint, "bar": bar}
+
+    def show_page(self, key: str):
+        if key not in self.pages:
+            return
+        if self.page == "notes" and key != "notes":
+            self.save_note_now()
+        for p in self.pages.values():
+            p.pack_forget()
+        self.pages[key].pack(fill="both", expand=True)
+        self.page = key
+        for k, item in self.nav_items.items():
+            active = k == key
+            item["paint"](self.c["sel"] if active else self.c["nav"])
+            item["bar"].configure(bg=self.c["accent"] if active else self.c["sel"] if active else self.c["nav"])
+        if key == "chat":
+            self.entry.focus()
+        elif key == "notes":
+            self.refresh_notes()
+        elif key == "tasks":
+            self.refresh_tasks()
+
+    def _title(self, parent, text):
+        return tk.Label(parent, text=text, bg=self.c["bg"], fg=self.c["text"], font=self.f_title, anchor="w")
+
+    def _subtitle(self, parent, text, **kw):
+        return tk.Label(parent, text=text, bg=self.c["bg"], fg=self.c["sub"], font=self.f_body, anchor="w", **kw)
+
+    def _page(self, title: str):
+        page = tk.Frame(self.content, bg=self.c["bg"])
+        head = tk.Frame(page, bg=self.c["bg"])
+        head.pack(fill="x", pady=(0, 14))
+        self._title(head, title).pack(side="left")
+        return page, head
+
+    def _card(self, parent, **pack):
+        frame = tk.Frame(parent, bg=self.c["card"], highlightthickness=1, highlightbackground=self.c["border"])
+        frame.pack(**pack)
+        return frame
+
+    def _text_widget(self, parent, **kw):
+        c = self.c
+        frame = tk.Frame(parent, bg=c["card"], highlightthickness=1, highlightbackground=c["border"])
+        txt = tk.Text(frame, bg=c["card"], fg=c["text"], insertbackground=c["text"], relief="flat",
+                      borderwidth=0, highlightthickness=0, padx=16, pady=12, wrap="word",
+                      selectbackground=c["accent"], selectforeground="#ffffff", **kw)
+        sb = ttk.Scrollbar(frame, orient="vertical", command=txt.yview)
+        txt.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        txt.pack(side="left", fill="both", expand=True)
+        return frame, txt
+
+    def _listbox(self, parent):
+        c = self.c
+        return tk.Listbox(parent, bg=c["card"], fg=c["text"], font=self.f_body, relief="flat", borderwidth=0,
+                          highlightthickness=0, activestyle="none", selectbackground=c["listsel"],
+                          selectforeground=c["text"], exportselection=False)
+
+    # ---------- Start ----------
+    def _build_home(self):
+        c = self.c
+        page = tk.Frame(self.content, bg=c["bg"])
+        hour = datetime.now().hour
+        greet = "Dzień dobry" if 5 <= hour < 18 else "Dobry wieczór"
+        self._title(page, f"{greet}!").pack(anchor="w")
+        self._subtitle(page, "W czym mogę pomóc? Wpisz polecenie albo wybierz kafelek.").pack(
+            anchor="w", pady=(2, 14))
+
+        ask = tk.Frame(page, bg=c["bg"])
+        ask.pack(fill="x", pady=(0, 16))
+        self.home_entry = ttk.Entry(ask, font=self.f_input)
+        self.home_entry.pack(side="left", fill="x", expand=True, ipady=4)
+        self.home_entry.bind("<Return>", lambda e: self._send_from_home())
+        ttk.Button(ask, text="Zapytaj", style="Accent.TButton", command=self._send_from_home).pack(
+            side="left", padx=(8, 0), ipady=2)
+
+        grid = tk.Frame(page, bg=c["bg"])
+        grid.pack(fill="both", expand=True)
+        cols = 3
+        for i in range(cols):
+            grid.grid_columnconfigure(i, weight=1, uniform="tile")
+        for i in range(2):
+            grid.grid_rowconfigure(i, weight=1, uniform="tilerow")
+        self.tile_subs = {}
+        for i, (key, mdl, fb, title, sub, color) in enumerate(TILES):
+            self._tile(grid, key, self.icon(mdl, fb), title, sub, color).grid(
+                row=i // cols, column=i % cols, sticky="nsew", padx=5, pady=5)
+        return page
+
+    def _tile(self, parent, key, icon, title, sub, color):
+        hover = _lighten(color, 0.15)
+        tile = tk.Frame(parent, bg=color, cursor="hand2", height=140)
+        tile.grid_propagate(False)
+        ic = tk.Label(tile, text=icon, bg=color, fg="#ffffff", font=self.icon_font_of(26))
+        ic.place(x=20, y=18)
+        t = tk.Label(tile, text=title, bg=color, fg="#ffffff", font=self.f_tile, anchor="w")
+        t.place(x=20, rely=1.0, y=-60)
+        s = tk.Label(tile, text=sub, bg=color, fg="#eeeeee", font=self.f_small, anchor="w")
+        s.place(x=20, rely=1.0, y=-32)
+        self.tile_subs[key] = (s, sub)
+        widgets = (tile, ic, t, s)
+
+        def paint(bg):
+            for w in widgets:
+                w.configure(bg=bg)
+
+        for w in widgets:
+            w.bind("<Enter>", lambda e: paint(hover))
+            w.bind("<Leave>", lambda e: paint(color))
+            w.bind("<Button-1>", lambda e: self._tile_click(key))
+        return tile
+
+    def _tile_click(self, key):
+        if key == "voice":
+            self.toggle_conversation()
+        elif key == "dictate":
+            self.toggle_dictation()
+        else:
+            self.show_page(key)
+
+    def _update_tiles(self):
+        if not getattr(self, "tile_subs", None):
+            return
+        s, base = self.tile_subs["voice"]
+        s.configure(text="WŁĄCZONA – słucham" if self.conversation else base)
+        s, base = self.tile_subs["dictate"]
+        s.configure(text="WŁĄCZONE – mów" if self.dictating else base)
+
+    def _send_from_home(self):
+        text = self.home_entry.get().strip()
+        if not text:
+            return
+        self.home_entry.delete(0, "end")
+        self.show_page("chat")
+        self.send(text)
+
+    # ---------- Czat ----------
+    def _build_chat(self):
+        c = self.c
+        page, head = self._page("Czat")
+        ttk.Button(head, text="Nowa rozmowa", command=self.new_chat).pack(side="right")
+        bottom = tk.Frame(page, bg=c["bg"])
+        bottom.pack(fill="x", side="bottom", pady=(12, 0))
+        frame, self.chat = self._text_widget(page, font=self.f_body, state="disabled", spacing3=4)
+        frame.pack(fill="both", expand=True)
+        self.chat.tag_config("user_head", foreground=c["user"], font=self.f_bold, spacing1=12)
+        self.chat.tag_config("asst_head", foreground=c["accent"], font=self.f_bold, spacing1=12)
+        self.chat.tag_config("user", foreground=c["text"])
+        self.chat.tag_config("assistant", foreground=c["text"])
+        self.chat.tag_config("action", foreground=c["muted"], font=self.f_small, lmargin1=18, lmargin2=18)
+        self.chat.tag_config("info", foreground=c["ok"], spacing1=6)
+        self.chat.tag_config("error", foreground=c["error"], spacing1=6)
+
+        self.entry = ttk.Entry(bottom, font=self.f_input)
+        self.entry.pack(side="left", fill="x", expand=True, ipady=4)
+        self.entry.bind("<Return>", lambda e: self.send())
+        self.btn_mic = ttk.Button(bottom, text="🎤 Mów", command=self.toggle_mic)
+        self.btn_mic.pack(side="left", padx=(8, 0), ipady=2)
+        ttk.Button(bottom, text="Wyślij", style="Accent.TButton", command=self.send).pack(
+            side="left", padx=(8, 0), ipady=2)
+        ttk.Button(bottom, text="Stop", command=self.stop).pack(side="left", padx=(8, 0), ipady=2)
+        return page
+
+    # ---------- Notatki ----------
+    def _build_notes(self):
+        c = self.c
+        page, head = self._page("Notatki")
+        self.btn_dict = ttk.Button(head, text="🎤 Dyktuj", command=self.toggle_dictation)
+        self.btn_dict.pack(side="right")
+        ttk.Button(head, text="Folder", command=self.open_notes).pack(side="right", padx=(0, 8))
+        ttk.Button(head, text="Usuń", command=self.delete_note).pack(side="right", padx=(0, 8))
+        ttk.Button(head, text="Nowa notatka", style="Accent.TButton",
+                   command=self.create_note).pack(side="right", padx=(0, 8))
+
+        body = tk.Frame(page, bg=c["bg"])
+        body.pack(fill="both", expand=True)
+        left = tk.Frame(body, bg=c["card"], width=230, highlightthickness=1, highlightbackground=c["border"])
+        left.pack(side="left", fill="y")
+        left.pack_propagate(False)
+        self.notes_list = self._listbox(left)
+        self.notes_list.pack(fill="both", expand=True, padx=6, pady=6)
+        self.notes_list.bind("<<ListboxSelect>>", self._on_note_select)
+
+        right = tk.Frame(body, bg=c["bg"])
+        right.pack(side="left", fill="both", expand=True, padx=(12, 0))
+        self.note_title = tk.Label(right, text="Nowa notatka – po prostu zacznij pisać", bg=c["bg"], fg=c["text"],
+                                   font=self.f_sub, anchor="w")
+        self.note_title.pack(fill="x", pady=(0, 6))
+        self.note_info = tk.Label(right, text="Zapis automatyczny", bg=c["bg"], fg=c["muted"], font=self.f_small,
+                                  anchor="w")
+        self.note_info.pack(fill="x", side="bottom", pady=(4, 0))
+        frame, self.note_text = self._text_widget(right, font=self.f_note, undo=True)
+        frame.pack(fill="both", expand=True)
+        self.note_text.bind("<<Modified>>", self._on_note_modified)
+        return page
+
+    # ---------- Zadania ----------
+    def _build_tasks(self):
+        page, head = self._page("Zadania")
+        ttk.Button(head, text="Odśwież", command=self.refresh_tasks).pack(side="right")
+        ttk.Button(head, text="Usuń", command=self._task_delete).pack(side="right", padx=(0, 8))
+        ttk.Button(head, text="Uruchom teraz", style="Accent.TButton",
+                   command=self._task_run_now).pack(side="right", padx=(0, 8))
+        card = self._card(page, fill="both", expand=True)
+        self.tasks_list = self._listbox(card)
+        self.tasks_list.pack(fill="both", expand=True, padx=8, pady=8)
+        self._subtitle(page, "Nowe zadanie dodasz w czacie, np.: „Codziennie o 8:00 sprawdź kurs euro i zapisz do "
+                             "notatki”. Zadania działają, gdy aplikacja jest włączona.",
+                       wraplength=640, justify="left").pack(fill="x", pady=(10, 0))
+        return page
+
+    def refresh_tasks(self):
+        if not hasattr(self, "tasks_list"):
+            return
+        self._tasks = scheduler.load_tasks()
+        self.tasks_list.delete(0, "end")
+        for t in self._tasks:
+            self.tasks_list.insert("end", "  " + scheduler.describe(t))
+        if not self._tasks:
+            self.tasks_list.insert("end", "  Brak zaplanowanych zadań.")
+
+    def _selected_task(self):
+        sel = self.tasks_list.curselection()
+        if sel and sel[0] < len(self._tasks):
+            return self._tasks[sel[0]]
+        return None
+
+    def _task_delete(self):
+        t = self._selected_task()
+        if t:
+            scheduler.delete_task(t["id"])
+            self.refresh_tasks()
+
+    def _task_run_now(self):
+        t = self._selected_task()
+        if t:
+            self.show_page("chat")
+            self._run_scheduled(t)
+
+    # ---------- Ustawienia ----------
+    def _build_settings(self):
+        c = self.c
+        page, _head = self._page("Ustawienia")
+
+        def section(title):
+            card = self._card(page, fill="x", pady=(0, 10))
+            tk.Label(card, text=title, bg=c["card"], fg=c["text"], font=self.f_bold, anchor="w").pack(
+                fill="x", padx=16, pady=(12, 4))
+            return card
+
+        def switch(card, text, var):
+            row = tk.Frame(card, bg=c["card"])
+            row.pack(fill="x", padx=16, pady=3)
+            tk.Label(row, text=text, bg=c["card"], fg=c["text"], font=self.f_body, anchor="w").pack(side="left")
+            kw = {"style": "Switch.TCheckbutton"} if self.has_sv else {}
+            ttk.Checkbutton(row, variable=var, command=self._prefs_changed, **kw).pack(side="right")
+
+        s = section("Wygląd")
+        row = tk.Frame(s, bg=c["card"])
+        row.pack(fill="x", padx=16, pady=(4, 12))
+        tk.Label(row, text="Motyw (system = taki jak w Windows)", bg=c["card"], fg=c["text"],
+                 font=self.f_body).pack(side="left")
+        combo = ttk.Combobox(row, textvariable=self.var_theme, values=("system", "jasny", "ciemny"),
+                             state="readonly", width=12)
+        combo.pack(side="right")
+        combo.bind("<<ComboboxSelected>>", lambda e: (self._prefs_changed(), self.root.after(10, self._apply_theme)))
+
+        s = section("Głos i rozmowa")
+        switch(s, "Czytaj odpowiedzi na głos (także w czacie)", self.var_speak)
+        switch(s, "Zapisuj rozmowę do notatki dnia", self.var_log_conv)
+        tk.Frame(s, bg=c["card"], height=8).pack()
+
+        s = section("Bezpieczeństwo")
+        switch(s, "Pytaj o zgodę przed każdym kliknięciem", self.var_supervise)
+        switch(s, "Chowaj okno, gdy asystent klika", self.var_hide)
+        tk.Frame(s, bg=c["card"], height=8).pack()
+
+        s = section("Model AI")
+        tk.Label(s, text=f"Dostawca: {config.PROVIDER}     Model: {config.MODEL}\n"
+                         "Zmienisz to w pliku .env (ASYSTENT_DOSTAWCA, ASYSTENT_MODEL).",
+                 bg=c["card"], fg=c["sub"], font=self.f_body, justify="left", anchor="w").pack(
+            fill="x", padx=16, pady=(0, 12))
+        return page
+
+    def _prefs_changed(self):
+        config.CONFIRM_ALL_ACTIONS = self.var_supervise.get()
+        self.prefs.update(speak=self.var_speak.get(), supervise=self.var_supervise.get(),
+                          hide=self.var_hide.get(), log_conv=self.var_log_conv.get(), theme=self.var_theme.get())
+        save_prefs(self.prefs)
 
     def _on_tk_error(self, exc, val, tb):
         import traceback
 
         text = "".join(traceback.format_exception(exc, val, tb))
         try:
-            (config.LOG_DIR / "bledy.txt").open("a", encoding="utf-8").write(f"{datetime.now()}\n{text}\n")
+            with (config.LOG_DIR / "bledy.txt").open("a", encoding="utf-8") as f:
+                f.write(f"{datetime.now()}\n{text}\n")
         except Exception:
             pass
         self.log(f"Błąd w aplikacji: {val} (szczegóły w dane/logi/bledy.txt)", "error")
 
-    # ---------- budowa okna ----------
-    def _build(self):
-        top = ttk.Frame(self.root)
-        top.pack(fill="x", padx=6, pady=4)
-        self.btn_conv = tk.Button(top, text="🗣 Rozmowa: WYŁ", command=self.toggle_conversation,
-                                  relief="raised", padx=6)
-        self.btn_conv.pack(side="left")
-        ttk.Button(top, text="Nowa rozmowa", command=self.new_chat).pack(side="left", padx=4)
-        ttk.Button(top, text="Zadania", command=self.show_tasks).pack(side="left")
-        ttk.Checkbutton(top, text="Czytaj na głos", variable=self.var_speak).pack(side="right")
-
-        opts = ttk.Frame(self.root)
-        opts.pack(fill="x", padx=6)
-        ttk.Checkbutton(opts, text="Pytaj przed każdym kliknięciem",
-                        variable=self.var_supervise, command=self._sync_opts).pack(side="left")
-        ttk.Checkbutton(opts, text="Zapisuj rozmowę do notatek", variable=self.var_log_conv).pack(side="left", padx=8)
-        ttk.Checkbutton(opts, text="Chowaj okno", variable=self.var_hide).pack(side="right")
-
-        self.tabs = ttk.Notebook(self.root)
-        self.tabs.pack(fill="both", expand=True, padx=6, pady=4)
-
-        # --- zakładka Czat ---
-        chat_tab = ttk.Frame(self.tabs)
-        self.tabs.add(chat_tab, text="  Czat  ")
-        self.chat = scrolledtext.ScrolledText(chat_tab, wrap="word", state="disabled", font=("Segoe UI", 10))
-        self.chat.pack(fill="both", expand=True)
-        for k, c in COLORS.items():
-            self.chat.tag_config(k, foreground=c)
-        self.chat.tag_config("user", font=("Segoe UI", 10, "bold"))
-        self.chat.tag_config("action", font=("Segoe UI", 9))
-        bottom = ttk.Frame(chat_tab)
-        bottom.pack(fill="x", pady=(6, 0))
-        self.entry = ttk.Entry(bottom, font=("Segoe UI", 11))
-        self.entry.pack(side="left", fill="x", expand=True)
-        self.entry.bind("<Return>", lambda e: self.send())
-        self.btn_mic = ttk.Button(bottom, text="🎤", width=4, command=self.toggle_mic)
-        self.btn_mic.pack(side="left", padx=3)
-        ttk.Button(bottom, text="Wyślij", command=self.send).pack(side="left")
-        ttk.Button(bottom, text="⏹", width=3, command=self.stop).pack(side="left", padx=3)
-
-        # --- zakładka Notatki ---
-        notes_tab = ttk.Frame(self.tabs)
-        self.tabs.add(notes_tab, text="  Notatki  ")
-        left = ttk.Frame(notes_tab)
-        left.pack(side="left", fill="y")
-        self.notes_list = tk.Listbox(left, width=24, font=("Segoe UI", 9), exportselection=False)
-        self.notes_list.pack(fill="y", expand=True)
-        self.notes_list.bind("<<ListboxSelect>>", self._on_note_select)
-        lb = ttk.Frame(left)
-        lb.pack(fill="x", pady=(4, 0))
-        ttk.Button(lb, text="Nowa", width=6, command=self.create_note).pack(side="left")
-        ttk.Button(lb, text="Usuń", width=6, command=self.delete_note).pack(side="left", padx=2)
-        ttk.Button(lb, text="Folder", width=6, command=self.open_notes).pack(side="left")
-
-        right = ttk.Frame(notes_tab)
-        right.pack(side="left", fill="both", expand=True, padx=(6, 0))
-        head = ttk.Frame(right)
-        head.pack(fill="x")
-        self.note_title = ttk.Label(head, text="(wybierz albo utwórz notatkę)", font=("Segoe UI", 10, "bold"))
-        self.note_title.pack(side="left")
-        self.btn_dict = tk.Button(head, text="🎤 Dyktuj", command=self.toggle_dictation, padx=6)
-        self.btn_dict.pack(side="right")
-        self.note_text = scrolledtext.ScrolledText(right, wrap="word", undo=True, font=("Segoe UI", 11))
-        self.note_text.pack(fill="both", expand=True, pady=(4, 0))
-        self.note_text.bind("<<Modified>>", self._on_note_modified)
-        self.note_info = ttk.Label(right, text="Zapis automatyczny.", foreground="#777")
-        self.note_info.pack(fill="x")
-
-        self.status = ttk.Label(self.root, text="Gotowy", anchor="w")
-        self.status.pack(fill="x", padx=6, pady=(0, 4))
-        self.entry.focus()
-
-    def _sync_opts(self):
-        config.CONFIRM_ALL_ACTIONS = self.var_supervise.get()
-
-    # ---------- wątki -> UI ----------
+    # =====================================================================
+    # wątki -> UI
+    # =====================================================================
     def _pump(self):
         try:
             while True:
@@ -175,13 +619,17 @@ class App:
         done.wait()
         return box.get("v")
 
-    # ---------- interfejs dla agenta ----------
+    # =====================================================================
+    # interfejs dla agenta
+    # =====================================================================
     def log(self, text: str, kind: str = "info"):
-        prefix = {"user": "Ty: ", "assistant": "Asystent: "}.get(kind, "")
-
         def do():
             self.chat.configure(state="normal")
-            self.chat.insert("end", prefix + text.strip() + "\n\n", kind)
+            if kind == "user":
+                self.chat.insert("end", "Ty\n", ("user_head",))
+            elif kind == "assistant":
+                self.chat.insert("end", "Asystent\n", ("asst_head",))
+            self.chat.insert("end", text.strip() + "\n", (kind,))
             self.chat.configure(state="disabled")
             self.chat.see("end")
 
@@ -195,36 +643,39 @@ class App:
             ok = messagebox.askyesno("Asystent prosi o zgodę", f"{action}\n\nPowód: {reason}\n\nCzy mogę to zrobić?",
                                      parent=self.root)
             self.root.attributes("-topmost", False)
-            if self.var_hide.get() and self.busy.is_set():
+            if self.var_hide.get() and self.busy.is_set() and not self.conversation:
                 self.root.iconify()
             return ok
 
         ok = self._call_ui_and_wait(ask)
-        self.log(f"Zgoda: {'TAK' if ok else 'NIE'} - {action}", "info")
+        self.log(f"Zgoda: {'TAK' if ok else 'NIE'} – {action}", "info")
         return bool(ok)
 
     def confirm_actions(self, descriptions: list[str]) -> bool:
         return self.confirm("Wykonam na ekranie:\n" + "\n".join(descriptions), "tryb nadzoru")
 
-    # ---------- akcje użytkownika ----------
+    # =====================================================================
+    # czat i praca asystenta
+    # =====================================================================
     def send(self, text: str | None = None, from_voice: bool = False):
         text = (text if text is not None else self.entry.get()).strip()
         if not text:
             return
         if self.busy.is_set():
-            self.log("Poczekaj, aż skończę (albo powiedz „stop” / naciśnij ⏹).", "info")
+            self.log("Poczekaj, aż skończę (albo powiedz „stop” / naciśnij Stop).", "info")
             return
         self.entry.delete(0, "end")
         self.log(("🗣 " if from_voice else "") + text, "user")
         if self.var_log_conv.get():
             self._log_conv("Ty", text)
+        if self.page == "home":
+            self.show_page("chat")
         self._start_job(self.agent, text, speak=from_voice and self.conversation, log_reply=True)
 
     def _start_job(self, agent, text: str, on_done=None, speak: bool = False, log_reply: bool = False):
         self.busy.set()
         self.current_agent = agent
-        self.status.configure(text="Pracuję…")
-        # w rozmowie głosowej nie chowamy okna - pytanie mogło nie wymagać klikania
+        self._update_status()
         if self.var_hide.get() and agent.computer and not self.conversation:
             self.root.iconify()
 
@@ -243,6 +694,7 @@ class App:
                 if reply and log_reply and self.var_log_conv.get():
                     self._log_conv("Asystent", reply)
                 self._on_ui(self.refresh_notes)
+                self._on_ui(self.refresh_tasks)
                 if on_done:
                     on_done(reply)
 
@@ -269,7 +721,7 @@ class App:
 
     def toggle_mic(self):
         if not self.recorder:
-            self.log("Mikrofon niedostępny (zainstaluj pakiety z requirements.txt).", "error")
+            self.log("Mikrofon niedostępny (uruchom start.bat, żeby doinstalować pakiety głosu).", "error")
             return
         if not self.recorder.recording:
             try:
@@ -277,11 +729,11 @@ class App:
             except Exception as e:
                 self.log(f"Nie mogę włączyć mikrofonu: {e}", "error")
                 return
-            self.btn_mic.configure(text="⏺")
-            self.status.configure(text="Słucham… (kliknij 🎤 / F9 ponownie, aby zakończyć)")
+            self.btn_mic.configure(text="⏺ Koniec")
+            self.status.configure(text="Słucham… (kliknij ponownie albo F9, aby zakończyć)")
             return
         audio = self.recorder.stop()
-        self.btn_mic.configure(text="🎤")
+        self.btn_mic.configure(text="🎤 Mów")
         self.status.configure(text="Rozpoznaję mowę…")
 
         def work():
@@ -292,7 +744,7 @@ class App:
             except Exception as e:
                 self.log(f"Błąd rozpoznawania mowy: {e}", "error")
                 text = ""
-            self._on_ui(lambda: self.status.configure(text="Gotowy"))
+            self._on_ui(self._update_status)
             if text:
                 self._on_ui(lambda: self.send(text))
             else:
@@ -305,12 +757,16 @@ class App:
 
         open_target(str(config.NOTES_DIR))
 
-    # ---------- notatki ----------
+    # =====================================================================
+    # notatki
+    # =====================================================================
     def refresh_notes(self):
+        if not hasattr(self, "notes_list"):
+            return
         self._notes = notes.list_notes()
         self.notes_list.delete(0, "end")
         for p in self._notes:
-            self.notes_list.insert("end", p.stem)
+            self.notes_list.insert("end", "  " + p.stem)
         if self.note_path in self._notes:
             i = self._notes.index(self.note_path)
             self.notes_list.selection_clear(0, "end")
@@ -319,7 +775,6 @@ class App:
                 self._reload_note_if_changed()
 
     def _reload_note_if_changed(self):
-        # np. asystent dopisał coś do otwartej notatki przez save_note
         text = notes.read(self.note_path)
         if text != self.note_text.get("1.0", "end-1c"):
             self._set_note_text(text)
@@ -345,7 +800,7 @@ class App:
     def create_note(self, title: str | None = None):
         path = notes.new_note(title)
         self.open_note(path)
-        self.tabs.select(1)
+        self.show_page("notes")
         self.note_text.focus()
         return path
 
@@ -360,7 +815,7 @@ class App:
             messagebox.showerror("Błąd", str(e), parent=self.root)
             return
         self.note_path = None
-        self.note_title.configure(text="(wybierz albo utwórz notatkę)")
+        self.note_title.configure(text="Nowa notatka – po prostu zacznij pisać")
         self._set_note_text("")
         self.refresh_notes()
 
@@ -368,7 +823,6 @@ class App:
         if not self.note_text.edit_modified():
             return
         if self.note_path is None:
-            # ktoś zaczął pisać bez otwartej notatki - tworzymy ją
             text = self.note_text.get("1.0", "end-1c")
             self.note_path = notes.new_note()
             self.note_title.configure(text=self.note_path.stem)
@@ -410,7 +864,9 @@ class App:
         except OSError:
             pass
 
-    # ---------- głos: rozmowa i dyktowanie ----------
+    # =====================================================================
+    # głos: rozmowa i dyktowanie
+    # =====================================================================
     def _ensure_listener(self) -> bool:
         if self.listener and self.listener.is_alive():
             return True
@@ -419,7 +875,7 @@ class App:
             return False
         try:
             from .voice import ContinuousListener
-            import sounddevice  # noqa: F401 - sprawdzamy, czy jest mikrofon/pakiet
+            import sounddevice  # noqa: F401
         except Exception as e:
             self.log(f"Mikrofon niedostępny: {e}. Uruchom start.bat, żeby doinstalować pakiety głosu.", "error")
             return False
@@ -441,21 +897,20 @@ class App:
     def toggle_conversation(self):
         if self.conversation:
             self.conversation = False
-            self.btn_conv.configure(text="🗣 Rozmowa: WYŁ", relief="raised", bg=self.root.cget("bg"))
             self._stop_listener_if_unused()
             self.log("Rozmowa głosowa wyłączona.", "info")
+            self._update_status()
             return
         if not self._ensure_listener():
             return
         self.conversation = True
-        self.btn_conv.configure(text="🗣 Rozmowa: WŁ", relief="sunken", bg="#c8e6c9")
-        self.log("Rozmowa głosowa włączona - mów normalnie, odpowiem na głos.", "info")
+        self.log("Rozmowa głosowa włączona – mów normalnie, odpowiem na głos.", "info")
         self._update_status()
 
     def toggle_dictation(self):
         if self.dictating:
             self.dictating = False
-            self.btn_dict.configure(text="🎤 Dyktuj", relief="raised", bg=self.root.cget("bg"))
+            self.btn_dict.configure(text="🎤 Dyktuj")
             self.save_note_now()
             self._stop_listener_if_unused()
             self.log("Koniec dyktowania.", "info")
@@ -465,8 +920,8 @@ class App:
             return
         self.dictating = True
         self._ensure_note()
-        self.tabs.select(1)
-        self.btn_dict.configure(text="⏺ Dyktuję… (kliknij, aby zakończyć)", relief="sunken", bg="#ffcdd2")
+        self.show_page("notes")
+        self.btn_dict.configure(text="⏺ Zakończ dyktowanie")
         self.log(f"Dyktowanie do notatki „{self.note_path.stem}”. Powiedz „koniec dyktowania”, aby zakończyć.", "info")
         self._update_status()
 
@@ -512,45 +967,18 @@ class App:
             parts.append("rozpoznaję mowę…")
         elif listener_state == "listening" and (self.conversation or self.dictating):
             parts.append("słucham")
-        self.status.configure(text=" · ".join(parts) or "Gotowy")
+        self.status.configure(text="  ·  ".join(parts) or "Gotowy")
+        self._update_tiles()
 
+    # =====================================================================
+    # zadania zaplanowane
+    # =====================================================================
     def show_tasks(self):
-        win = tk.Toplevel(self.root)
-        win.title("Zaplanowane zadania")
-        win.geometry("620x300")
-        lb = tk.Listbox(win, font=("Segoe UI", 9))
-        lb.pack(fill="both", expand=True, padx=6, pady=6)
+        self.show_page("tasks")
 
-        def refresh():
-            lb.delete(0, "end")
-            self._tasks = scheduler.load_tasks()
-            for t in self._tasks:
-                lb.insert("end", scheduler.describe(t))
-            if not self._tasks:
-                lb.insert("end", "Brak zadań. Powiedz np.: 'Codziennie o 8:00 sprawdź kurs euro i zapisz do notatki'.")
-
-        def delete():
-            sel = lb.curselection()
-            if sel and sel[0] < len(self._tasks):
-                scheduler.delete_task(self._tasks[sel[0]]["id"])
-                refresh()
-
-        def run_now():
-            sel = lb.curselection()
-            if sel and sel[0] < len(self._tasks):
-                self._run_scheduled(self._tasks[sel[0]])
-
-        btns = ttk.Frame(win)
-        btns.pack(fill="x", padx=6, pady=(0, 6))
-        ttk.Button(btns, text="Uruchom teraz", command=run_now).pack(side="left")
-        ttk.Button(btns, text="Usuń", command=delete).pack(side="left", padx=4)
-        ttk.Button(btns, text="Odśwież", command=refresh).pack(side="left")
-        refresh()
-
-    # ---------- zadania zaplanowane ----------
     def _run_scheduled(self, task: dict):
         if self.busy.is_set():
-            self.log(f"Zadanie '{task['title']}' czeka - jestem zajęty.", "info")
+            self.log(f"Zadanie „{task['title']}” czeka – jestem zajęty.", "info")
             return
         self.log(f"⏰ Zadanie zaplanowane: {task['title']}", "info")
         agent = create_agent(self, unattended=True, allow_risky=task.get("allow_risky", False))

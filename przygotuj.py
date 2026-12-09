@@ -26,7 +26,7 @@ _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 # (nazwa do importu, pakiet do instalacji)
 CORE = [("dotenv", "python-dotenv"), ("pyautogui", "pyautogui"), ("mss", "mss"), ("PIL", "Pillow"),
         ("pyperclip", "pyperclip"), ("httpx", "httpx")]
-EXTRA = [("ddgs", "ddgs"), ("bs4", "beautifulsoup4")]
+EXTRA = [("ddgs", "ddgs"), ("bs4", "beautifulsoup4"), ("sv_ttk", "sv-ttk")]
 if sys.platform == "win32":
     EXTRA.append(("uiautomation", "uiautomation"))
 VOICE = [("sounddevice", "sounddevice"), ("numpy", "numpy"), ("faster_whisper", "faster-whisper"),
