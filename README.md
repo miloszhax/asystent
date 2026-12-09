@@ -44,6 +44,9 @@ zgadywać piksele.
 4. Kliknij dwukrotnie **`start.bat`**. Za pierwszym razem sam zainstaluje pakiety i pobierze model AI (~6 GB) –
    to potrwa. Potem otworzy się okno asystenta. Czarnego okna nie zamykaj (możesz je zminimalizować).
 
+Po pierwszym udanym uruchomieniu na pulpicie pojawi się skrót **Asystent** – od tej pory możesz uruchamiać
+asystenta nim (czarne okno startuje wtedy zminimalizowane). Jeśli skrót usuniesz, nie będzie tworzony ponownie.
+
 `start.bat` przy każdym uruchomieniu sprawdza, czy niczego nie brakuje, i sam doinstalowuje brakujące pakiety.
 Jeśli Ollama jest w nietypowym miejscu, dopisz do `.env` np. `OLLAMA_EXE=E:\Ollama\ollama.exe`.
 
@@ -146,7 +149,8 @@ asystent/
   scheduler.py  zadania zaplanowane (dane/zadania.json)
   voice.py      mikrofon + Whisper (mowa→tekst), ciągłe słuchanie, SAPI (tekst→mowa)
 aktualizuj.py   automatyczne aktualizacje z GitHuba
-przygotuj.py    instalacja pakietów, Ollama i model przed startem
+przygotuj.py    instalacja pakietów, Ollama, model i skrót na pulpicie przed startem
+ikona.py        rysuje ikonę aplikacji (asystent.ico)
   gui.py        okno aplikacji (tkinter)
 tests/        testy bez klucza API, sieci i ekranu
 ```

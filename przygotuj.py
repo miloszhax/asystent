@@ -188,6 +188,56 @@ def ensure_model(model: str) -> bool:
     return True
 
 
+def ensure_icon() -> Path | None:
+    ico = ROOT / "asystent.ico"
+    if ico.exists():
+        return ico
+    try:
+        sys.path.insert(0, str(ROOT))
+        from ikona import make_icon
+
+        return make_icon(ico)
+    except Exception as e:
+        say(f"Uwaga: nie udało się utworzyć ikony ({e}).")
+        return None
+
+
+def ensure_desktop_shortcut(icon: Path | None) -> None:
+    """Tworzy skrót "Asystent" na pulpicie (raz; jeśli go usuniesz, nie wróci).
+    Pulpit odczytujemy z Windows, więc działa też, gdy jest w OneDrive."""
+    if sys.platform != "win32":
+        return
+    marker = ROOT / "dane" / ".skrot_na_pulpicie"
+    if marker.exists():
+        return
+    def q(p) -> str:  # ścieżka w apostrofach PowerShella
+        return "'" + str(p).replace("'", "''") + "'"
+
+    target = ROOT / "start.bat"
+    ps = (
+        "$d=[Environment]::GetFolderPath('Desktop');"
+        "$s=(New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $d 'Asystent.lnk'));"
+        f"$s.TargetPath={q(target)};"
+        f"$s.WorkingDirectory={q(ROOT)};"
+        "$s.WindowStyle=7;"
+        "$s.Description='Asystent AI';"
+        + (f"$s.IconLocation={q(str(icon) + ',0')};" if icon else "")
+        + "$s.Save();Write-Output (Join-Path $d 'Asystent.lnk')"
+    )
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                            "-Command", ps], capture_output=True, text=True, timeout=30)
+    except Exception as e:
+        say(f"Uwaga: nie udało się utworzyć skrótu na pulpicie ({e}).")
+        return
+    if r.returncode == 0:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(r.stdout.strip(), encoding="utf-8")
+        say(f"Utworzono skrót na pulpicie: {r.stdout.strip()}")
+    else:
+        say(f"Uwaga: nie udało się utworzyć skrótu na pulpicie: {r.stderr.strip()[:200]}")
+
+
 def main() -> int:
     say(f"Python {sys.version.split()[0]} ({sys.executable})")
     if sys.version_info < (3, 10):
@@ -227,6 +277,7 @@ def main() -> int:
     elif provider == "claude" and not (env.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_API_KEY")):
         say("BŁĄD: wybrano Claude, ale w pliku .env brakuje ANTHROPIC_API_KEY.")
         return 1
+    ensure_desktop_shortcut(ensure_icon())
     say("Wszystko gotowe.")
     return 0
 

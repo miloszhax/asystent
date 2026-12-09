@@ -75,8 +75,21 @@ def save_prefs(prefs: dict) -> None:
 
 class App:
     def __init__(self):
+        if sys.platform == "win32":
+            try:  # własna ikona na pasku zadań zamiast ikony Pythona
+                import ctypes
+
+                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Asystent.App")
+            except Exception:
+                pass
         self.root = tk.Tk()
         self.root.title("Asystent")
+        ico = config.APP_DIR / "asystent.ico"
+        if ico.exists() and sys.platform == "win32":
+            try:
+                self.root.iconbitmap(default=str(ico))
+            except tk.TclError:
+                pass
         self.root.geometry("980x680")
         self.root.minsize(760, 520)
         self.root.report_callback_exception = self._on_tk_error

@@ -63,6 +63,8 @@ if errorlevel 1 (
 exit /b 0
 
 :fail
+rem okno moglo byc zminimalizowane (skrot na pulpicie) - pokazujemy komunikat
+powershell -NoProfile -Command "Add-Type -AssemblyName System.Windows.Forms; [void][System.Windows.Forms.MessageBox]::Show('Asystent nie wystartowal. Szczegoly sa w czarnym oknie na pasku zadan.','Asystent')" >nul 2>nul
 echo.
 echo Nacisnij dowolny klawisz, aby zamknac to okno...
 pause >nul
