@@ -81,15 +81,10 @@ class LocalAgent:
         self.allow_risky = allow_risky
         self.stop_event = threading.Event()
         self.model = config.MODEL
-        if client is None:
-            from openai import OpenAI
-
-            client = OpenAI(base_url=config.BASE_URL, api_key=config.API_KEY, timeout=600)
-            if config.PROVIDER == "ollama":
-                from .ollama_util import ensure_ctx_model
-
-                self.model = ensure_ctx_model(config.MODEL, config.OLLAMA_CONTEXT)
-        self.client = client
+        # klient i model z dużym kontekstem przygotowywane leniwie (prepare), żeby okno pokazało się od razu
+        self._client = client
+        self._ctx_ready = client is not None
+        self._prep_lock = threading.Lock()
         self.computer: Computer | None = None
         if config.ALLOW_COMPUTER:
             try:
@@ -103,6 +98,33 @@ class LocalAgent:
                             "wynik zapisz przez save_note i opisz w odpowiedzi.")
         self.tools = [_fn(t) for t in (SCREEN_TOOLS if self.computer else []) + WEB_TOOLS + CUSTOM_TOOLS]
         self.reset()
+
+    def prepare(self, warm: bool = False):
+        """Łączy się z modelem. Dla Ollamy: czeka, aż wystartuje (start.bat nie czeka), ustawia model
+        z większym kontekstem i opcjonalnie wczytuje go do pamięci. Bezpieczne do wołania wiele razy."""
+        with self._prep_lock:
+            if self._client is None:
+                from openai import OpenAI
+
+                self._client = OpenAI(base_url=config.BASE_URL, api_key=config.API_KEY, timeout=600)
+            if config.PROVIDER != "ollama" or self._ctx_ready:
+                return
+            from . import ollama_util
+
+            if not ollama_util.is_up():
+                self.ui.log("Czekam, aż Ollama się uruchomi…", "info")
+            if not ollama_util.wait_until_up(90):
+                return
+            self.model = ollama_util.ensure_ctx_model(config.MODEL, config.OLLAMA_CONTEXT)
+            self._ctx_ready = True
+        if warm:
+            ollama_util.warm_up(self.model)
+
+    @property
+    def client(self):
+        if self._client is None or not self._ctx_ready:
+            self.prepare()
+        return self._client
 
     def reset(self):
         self.messages: list[dict] = [{"role": "system", "content": self.system}]

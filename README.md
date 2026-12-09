@@ -98,6 +98,11 @@ Przykłady:
 - „Sprawdź pogodę w Krakowie na weekend.”
 - „Codziennie o 7:30 w dni robocze sprawdź kurs EUR i zapisz do notatki kursy.”
 
+## Gdy coś nie działa
+
+- **Asystent nie słyszy:** Ustawienia → Mikrofon → wybierz właściwy (nie Voicemod/wirtualny) i kliknij „Sprawdź (5 s)”. Podczas rozmowy na dole okna widać pasek głośności i stan: słucham / słyszę cię / rozpoznaję mowę. Błędy głosu zapisują się w `dane/logi/glos.txt`.
+- **Wolny start:** czasy poszczególnych kroków są w `dane/logi/czasy_startu.txt`. Pakiety i model są sprawdzane w pełni tylko po aktualizacji, zmianie ustawień modelu albo raz na tydzień.
+
 ## Aktualizacje
 
 `start.bat` przy każdym uruchomieniu sprawdza, czy jest nowa wersja, i sam ją pobiera. Twoje ustawienia (`.env`),

@@ -48,3 +48,33 @@ def ensure_ctx_model(base: str, num_ctx: int) -> str:
         return name
     except Exception:
         return base
+
+
+def is_up() -> bool:
+    try:
+        _req("/api/version", timeout=2)
+        return True
+    except Exception:
+        return False
+
+
+def wait_until_up(seconds: float = 90) -> bool:
+    """Czeka, aż Ollama zacznie odpowiadać (start.bat uruchamia ją w tle, bez czekania)."""
+    import time
+
+    end = time.monotonic() + seconds
+    while True:
+        if is_up():
+            return True
+        if time.monotonic() >= end:
+            return False
+        time.sleep(1)
+
+
+def warm_up(model: str) -> bool:
+    """Wczytuje model do pamięci zawczasu, żeby pierwsze polecenie nie czekało na to (pusty prompt = tylko wczytaj)."""
+    try:
+        _req("/api/generate", {"model": model, "keep_alive": "30m", "stream": False}, timeout=600)
+        return True
+    except Exception:
+        return False

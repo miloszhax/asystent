@@ -49,7 +49,7 @@ def _get(url: str, token: str | None, timeout: float, accept: str = "application
 
 
 def latest_sha(repo: str, token: str | None) -> str:
-    data = json.loads(_get(f"https://api.github.com/repos/{repo}/commits/{BRANCH}", token, 8))
+    data = json.loads(_get(f"https://api.github.com/repos/{repo}/commits/{BRANCH}", token, 5))
     return data["sha"]
 
 
@@ -88,6 +88,21 @@ def apply_zip(data: bytes, root: Path = ROOT) -> list[str]:
 
 
 def main() -> int:
+    try:  # pomiar czasu startu (plik może jeszcze nie istnieć przed pierwszą aktualizacją)
+        sys.path.insert(0, str(ROOT))
+        from asystent import czasy
+
+        czasy.mark_start()
+        stoper = czasy.Stoper("aktualizacja")
+    except Exception:
+        stoper = None
+    code = _main()
+    if stoper:
+        stoper.zapisz({0: "bez zmian", 10: "zaktualizowano", 11: "zaktualizowano start.bat"}.get(code, str(code)))
+    return code
+
+
+def _main() -> int:
     env = read_env()
     if env.get("ASYSTENT_AKTUALIZACJE", "1").lower() in ("0", "nie", "false", "off"):
         return 0

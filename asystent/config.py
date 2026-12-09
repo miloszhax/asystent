@@ -66,3 +66,7 @@ VOICE_ENABLED = _bool("ASYSTENT_GLOS", True)
 SPEAK_REPLIES = _bool("ASYSTENT_CZYTAJ_ODPOWIEDZI", False)
 WHISPER_MODEL = os.environ.get("ASYSTENT_WHISPER_MODEL", "small")
 LANGUAGE = os.environ.get("ASYSTENT_JEZYK", "pl")
+# Rozpoznawanie mowy: cpu (pewne) albo cuda/auto (karta graficzna NVIDIA - wymaga bibliotek CUDA i cuDNN)
+WHISPER_DEVICE = os.environ.get("ASYSTENT_WHISPER_URZADZENIE", "cpu").strip().lower() or "cpu"
+# Wczytaj model AI do pamięci zaraz po starcie, żeby pierwsze polecenie było szybsze
+WARM_UP = _bool("ASYSTENT_ROZGRZEWKA", True)

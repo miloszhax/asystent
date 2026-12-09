@@ -6,6 +6,7 @@ Kod wyjścia 0 = wszystko gotowe, 1 = problem (opis jest wypisany na ekranie).
 """
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -19,9 +20,14 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
 OLLAMA_URL = "http://127.0.0.1:11434"
 # połączenia do Ollamy zawsze bez serwera proxy (to lokalny program)
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+# Zapis udanego przygotowania. Dopóki nic się nie zmieni (wersja programu, Python, ustawienia modelu),
+# kolejne starty pomijają instalowanie pakietów i sprawdzanie modelu - to one trwały najdłużej.
+STAMP = ROOT / "dane" / ".przygotowanie.json"
+RECHECK_DAYS = 7
 
 # (nazwa do importu, pakiet do instalacji)
 CORE = [("dotenv", "python-dotenv"), ("pyautogui", "pyautogui"), ("mss", "mss"), ("PIL", "Pillow"),
@@ -56,9 +62,13 @@ def missing(pkgs):
 
 
 def pip_install(pkg: str) -> bool:
-    r = subprocess.run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check", pkg])
+    r = subprocess.run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "--prefer-binary",
+                        pkg])
     importlib.invalidate_caches()
     return r.returncode == 0
+
+
+FAILED_OPTIONAL: list[str] = []
 
 
 def ensure_packages(group, name: str, required: bool) -> bool:
@@ -67,6 +77,8 @@ def ensure_packages(group, name: str, required: bool) -> bool:
         return True
     say(f"Instaluję: {', '.join(p for _, p in todo)} ({name})...")
     failed = [pkg for _, pkg in todo if not pip_install(pkg)]
+    if not required:
+        FAILED_OPTIONAL.extend(failed)
     if not failed:
         return True
     if required:
@@ -126,7 +138,7 @@ def find_ollama_exe() -> str | None:
     return None
 
 
-def start_ollama() -> bool:
+def start_ollama(wait: bool = True) -> bool:
     exe = find_ollama_exe()
     if not exe:
         say()
@@ -141,6 +153,8 @@ def start_ollama() -> bool:
         flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS | subprocess.CREATE_NO_WINDOW
     subprocess.Popen([exe, "serve"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                      stdin=subprocess.DEVNULL, creationflags=flags, close_fds=True)
+    if not wait:  # asystent sam poczeka na Ollamę w tle - okno pokaże się od razu
+        return True
     for _ in range(30):
         time.sleep(1)
         if ollama_running():
@@ -193,7 +207,6 @@ def ensure_icon() -> Path | None:
     if ico.exists():
         return ico
     try:
-        sys.path.insert(0, str(ROOT))
         from ikona import make_icon
 
         return make_icon(ico)
@@ -238,16 +251,63 @@ def ensure_desktop_shortcut(icon: Path | None) -> None:
         say(f"Uwaga: nie udało się utworzyć skrótu na pulpicie: {r.stderr.strip()[:200]}")
 
 
+def fingerprint(env: dict) -> str:
+    """Wszystko, od czego zależy wynik przygotowania. Zmiana = pełne sprawdzenie przy następnym starcie."""
+    h = hashlib.sha256()
+    for f in ("przygotuj.py", "requirements.txt"):
+        try:
+            h.update((ROOT / f).read_bytes())
+        except OSError:
+            pass
+    h.update(sys.version.encode())
+    h.update(sys.executable.encode())
+    for k in ("ASYSTENT_DOSTAWCA", "ASYSTENT_MODEL", "ASYSTENT_KONTEKST", "ASYSTENT_GLOS"):
+        h.update(f"{k}={env.get(k, '')}".encode())
+    return h.hexdigest()
+
+
+def read_stamp() -> dict:
+    try:
+        return json.loads(STAMP.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def write_stamp(fp: str) -> None:
+    try:
+        STAMP.parent.mkdir(parents=True, exist_ok=True)
+        STAMP.write_text(json.dumps({"fp": fp, "t": time.time(), "nieudane": FAILED_OPTIONAL}), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def quick_start(env: dict, provider: str) -> bool:
+    """Szybka ścieżka: wszystko było już przygotowane. Zwraca False, jeśli trzeba pełnego sprawdzenia."""
+    stamp = read_stamp()
+    if stamp.get("fp") != fingerprint(env) or time.time() - stamp.get("t", 0) > RECHECK_DAYS * 86400:
+        return False
+    pkgs = CORE + PROVIDER_PKG.get(provider, OPENAI_PKG)
+    if missing(pkgs):
+        return False
+    if provider == "ollama" and not ollama_running():
+        if not start_ollama(wait=False):
+            return False
+    return True
+
+
 def main() -> int:
+    from asystent.czasy import Stoper
+
+    stoper = Stoper("przygotowanie")
+    code = _main(stoper)
+    stoper.zapisz("" if code == 0 else f"kod {code}")
+    return code
+
+
+def _main(stoper) -> int:
     say(f"Python {sys.version.split()[0]} ({sys.executable})")
     if sys.version_info < (3, 10):
         say("BŁĄD: potrzebny Python 3.10 lub nowszy. Zainstaluj Pythona 3.12 z python.org.")
-        return 1
-
-    if importlib.util.find_spec("tkinter") is None:
-        say("BŁĄD: ten Python nie ma modułu okienek (tkinter).")
-        say("Zainstaluj ponownie Pythona z python.org i zostaw zaznaczone 'tcl/tk and IDLE',")
-        say("potem usuń folder .venv i uruchom start.bat jeszcze raz.")
         return 1
 
     if not (ROOT / ".env").exists() and (ROOT / ".env.example").exists():
@@ -255,6 +315,17 @@ def main() -> int:
         say("Utworzono plik ustawień .env (domyślnie: darmowy model przez Ollamę).")
     env = read_env()
     provider = (env.get("ASYSTENT_DOSTAWCA") or "ollama").lower()
+
+    if quick_start(env, provider):
+        stoper.krok("szybki start")
+        say("Wszystko gotowe (sprawdzone wcześniej).")
+        return 0
+
+    if importlib.util.find_spec("tkinter") is None:
+        say("BŁĄD: ten Python nie ma modułu okienek (tkinter).")
+        say("Zainstaluj ponownie Pythona z python.org i zostaw zaznaczone 'tcl/tk and IDLE',")
+        say("potem usuń folder .venv i uruchom start.bat jeszcze raz.")
+        return 1
 
     if not ensure_packages(CORE, "podstawowe", required=True):
         return 1
@@ -264,15 +335,16 @@ def main() -> int:
     ensure_packages(EXTRA, "wyszukiwanie i numerowanie przycisków", required=False)
     if env.get("ASYSTENT_GLOS", "1") not in ("0", "false", "nie"):
         ensure_packages(VOICE, "obsługa głosu", required=False)
+    stoper.krok("pakiety")
 
     if provider == "ollama":
         if not ollama_running() and not start_ollama():
             return 1
+        stoper.krok("start Ollamy")
         model = env.get("ASYSTENT_MODEL") or "qwen3-vl:8b"
         if not ensure_model(model):
             return 1
         try:
-            sys.path.insert(0, str(ROOT))
             from asystent.ollama_util import ensure_ctx_model
 
             ctx = int(env.get("ASYSTENT_KONTEKST") or 16384)
@@ -281,6 +353,7 @@ def main() -> int:
                 say(f"Model z większą pamięcią rozmowy gotowy ({ctx} tokenów).")
         except Exception as e:
             say(f"Uwaga: nie udało się ustawić większego kontekstu ({e}).")
+        stoper.krok("model")
     elif provider == "gemini" and not env.get("GEMINI_API_KEY"):
         say("BŁĄD: wybrano Gemini, ale w pliku .env brakuje GEMINI_API_KEY.")
         return 1
@@ -288,6 +361,8 @@ def main() -> int:
         say("BŁĄD: wybrano Claude, ale w pliku .env brakuje ANTHROPIC_API_KEY.")
         return 1
     ensure_desktop_shortcut(ensure_icon())
+    stoper.krok("skrót")
+    write_stamp(fingerprint(env))
     say("Wszystko gotowe.")
     return 0
 

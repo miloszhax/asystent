@@ -73,8 +73,14 @@ def save_prefs(prefs: dict) -> None:
         pass
 
 
+MIC_DEFAULT = "domyślny (jak w Windows)"
+
+
 class App:
     def __init__(self):
+        from .czasy import Stoper
+
+        stoper = Stoper("okno")
         if sys.platform == "win32":
             try:  # własna ikona na pasku zadań zamiast ikony Pythona
                 import ctypes
@@ -115,11 +121,20 @@ class App:
         self.page = None
         self.has_sv = False
 
+        self._listen_state = None
+        self._last_unclear = 0.0
+        self._mic_test_stream = None
+        self.var_mic = tk.StringVar(value=self.prefs.get("mic") or MIC_DEFAULT)
+        stoper.krok("start Pythona i bibliotek")
+
         self._setup_fonts()
         self._apply_theme(initial=True)
+        stoper.krok("motyw")
         self._build()
+        stoper.krok("budowa okna")
 
         self.agent = create_agent(self)
+        stoper.krok("asystent")
         self.recorder = None
         self.speaker = None
         if config.VOICE_ENABLED:
@@ -143,6 +158,38 @@ class App:
         self.log("Cześć! Napisz, co mam zrobić, albo włącz Rozmowę (F10) i po prostu mów. "
                  "Powiedz „zanotuj …”, żeby dopisać coś do notatki, albo „zacznij dyktowanie”. "
                  "„Stop” albo Esc zatrzymuje pracę.", "info")
+
+        def shown():
+            from .czasy import since_start
+
+            total = since_start()
+            stoper.krok("pokazanie okna")
+            stoper.zapisz(f"od uruchomienia start.bat: {total:.1f}s" if total is not None else "")
+
+        self.root.after(50, shown)
+        # połączenie z modelem (i wczytanie go do pamięci) w tle - okno nie czeka
+        prepare = getattr(self.agent, "prepare", None)
+        if prepare:
+            threading.Thread(target=self._prepare_agent, args=(prepare,), daemon=True, name="prepare").start()
+
+    def _prepare_agent(self, prepare):
+        import time
+
+        t = time.perf_counter()
+        try:
+            prepare(warm=config.WARM_UP)
+        except Exception as e:
+            self.log(f"Nie udało się przygotować modelu: {e}", "error")
+            return
+        try:
+            from .czasy import Stoper
+
+            st = Stoper("model w tle")
+            st.parts.append(("połączenie i wczytanie modelu", time.perf_counter() - t))
+            st.t0 = t
+            st.zapisz()
+        except Exception:
+            pass
 
     # =====================================================================
     # wygląd
@@ -265,8 +312,12 @@ class App:
 
         right = tk.Frame(self.root, bg=c["bg"])
         right.pack(side="left", fill="both", expand=True)
-        self.status = ttk.Label(right, text="Gotowy", style="Status.TLabel", anchor="w", padding=(28, 6))
-        self.status.pack(fill="x", side="bottom")
+        bar = tk.Frame(right, bg=c["nav"])
+        bar.pack(fill="x", side="bottom")
+        self.level = ttk.Progressbar(bar, orient="horizontal", length=90, mode="determinate", maximum=1.0)
+        self.level_label = ttk.Label(bar, text="🎙", style="Status.TLabel")
+        self.status = ttk.Label(bar, text="Gotowy", style="Status.TLabel", anchor="w", padding=(28, 6))
+        self.status.pack(fill="x", side="left", expand=True)
         self.content = tk.Frame(right, bg=c["bg"])
         self.content.pack(fill="both", expand=True, padx=28, pady=(22, 12))
 
@@ -568,7 +619,22 @@ class App:
         s = section("Głos i rozmowa")
         switch(s, "Czytaj odpowiedzi na głos (także w czacie)", self.var_speak)
         switch(s, "Zapisuj rozmowę do notatki dnia", self.var_log_conv)
-        tk.Frame(s, bg=c["card"], height=8).pack()
+        row = tk.Frame(s, bg=c["card"])
+        row.pack(fill="x", padx=16, pady=(8, 2))
+        tk.Label(row, text="Mikrofon", bg=c["card"], fg=c["text"], font=self.f_body).pack(side="left")
+        ttk.Button(row, text="Sprawdź (5 s)", command=self.mic_test).pack(side="right", padx=(8, 0))
+        self.mic_combo = ttk.Combobox(row, textvariable=self.var_mic, state="readonly", width=38,
+                                      values=(MIC_DEFAULT,), postcommand=self._fill_mics)
+        self.mic_combo.pack(side="right")
+        self.mic_combo.bind("<<ComboboxSelected>>", lambda e: self._mic_changed())
+        row = tk.Frame(s, bg=c["card"])
+        row.pack(fill="x", padx=16, pady=(2, 12))
+        self.mic_test_label = tk.Label(row, text="Mów coś po kliknięciu „Sprawdź” - pasek powinien się ruszać. "
+                                                 "Jeśli stoi, wybierz inny mikrofon.",
+                                       bg=c["card"], fg=c["sub"], font=self.f_small, anchor="w")
+        self.mic_test_label.pack(side="left")
+        self.mic_test_bar = ttk.Progressbar(row, orient="horizontal", length=160, mode="determinate", maximum=1.0)
+        self.mic_test_bar.pack(side="right")
 
         s = section("Bezpieczeństwo")
         switch(s, "Pytaj o zgodę przed każdym kliknięciem", self.var_supervise)
@@ -585,7 +651,8 @@ class App:
     def _prefs_changed(self):
         config.CONFIRM_ALL_ACTIONS = self.var_supervise.get()
         self.prefs.update(speak=self.var_speak.get(), supervise=self.var_supervise.get(),
-                          hide=self.var_hide.get(), log_conv=self.var_log_conv.get(), theme=self.var_theme.get())
+                          hide=self.var_hide.get(), log_conv=self.var_log_conv.get(), theme=self.var_theme.get(),
+                          mic="" if self.var_mic.get() == MIC_DEFAULT else self.var_mic.get())
         save_prefs(self.prefs)
 
     def _on_tk_error(self, exc, val, tb):
@@ -758,6 +825,7 @@ class App:
             return
         if not self.recorder.recording:
             try:
+                self.recorder.device = self._mic_device()
                 self.recorder.start()
             except Exception as e:
                 self.log(f"Nie mogę włączyć mikrofonu: {e}", "error")
@@ -912,14 +980,132 @@ class App:
         except Exception as e:
             self.log(f"Mikrofon niedostępny: {e}. Uruchom start.bat, żeby doinstalować pakiety głosu.", "error")
             return False
+        self._stop_mic_test()
+        holder = []
         self.listener = ContinuousListener(
             on_text=lambda t: self._on_ui(lambda: self.handle_speech(t)),
             is_paused=lambda: bool(self.speaker and self.speaker.busy),
-            on_state=lambda st: self._on_ui(lambda: self._update_status(st)),
+            on_state=lambda st: self._on_ui(lambda: self._listener_state(holder[0] if holder else None, st)),
+            on_level=lambda v: self._on_ui(lambda: self._show_level(v)),
+            on_error=lambda t: self.log(t, "error"),
+            on_heard=lambda t: self._on_ui(lambda: self._heard(t)),
+            device=self._mic_device(),
         )
+        holder.append(self.listener)
         self.listener.start()
-        self.log("Słucham. Pierwsze uruchomienie rozpoznawania mowy może potrwać (pobieranie modelu).", "info")
         return True
+
+    def _listener_state(self, listener, st: str):
+        if st == "off" and listener is not None and listener is self.listener:
+            # słuchanie skończyło się samo (np. błąd mikrofonu) - wyłączamy przełączniki, żeby dało się włączyć ponownie
+            self.listener = None
+            if self.conversation:
+                self.conversation = False
+                self.log("Rozmowa głosowa wyłączona - mikrofon przestał działać (opis wyżej).", "error")
+            if self.dictating:
+                self.toggle_dictation()
+        self._update_status(st)
+
+    # ---------- mikrofon ----------
+    def _mic_device(self):
+        name = self.var_mic.get()
+        if not name or name == MIC_DEFAULT:
+            return None
+        try:
+            from .voice import find_microphone
+
+            return find_microphone(name)
+        except Exception:
+            return None
+
+    def _fill_mics(self):
+        try:
+            from .voice import list_microphones
+
+            names = [n for _, n in list_microphones()]
+        except Exception as e:
+            names = []
+            self.log(f"Nie mogę odczytać listy mikrofonów: {e}", "error")
+        self.mic_combo.configure(values=[MIC_DEFAULT] + names)
+
+    def _mic_changed(self):
+        self._prefs_changed()
+        if self.listener and self.listener.is_alive():  # słuchamy - przełączamy na nowy mikrofon
+            self.listener.stop()
+            self.listener = None
+            self._ensure_listener()
+        self.log(f"Mikrofon: {self.var_mic.get()}", "info")
+
+    def _show_level(self, v: float):
+        try:
+            self.level.configure(value=v)
+        except tk.TclError:
+            pass
+
+    def _heard(self, text: str):
+        """Każda rozpoznana wypowiedź - pusta też, żeby było widać, że mikrofon działa."""
+        import time
+
+        if not text.strip(" .,!?"):
+            if time.monotonic() - self._last_unclear > 20:
+                self._last_unclear = time.monotonic()
+                self.log("Słyszę dźwięk, ale nie rozpoznałem słów. Mów wyraźniej albo bliżej mikrofonu.", "info")
+
+    def mic_test(self):
+        """5 sekund podglądu głośności wybranego mikrofonu (bez rozpoznawania mowy)."""
+        if self.listener and self.listener.is_alive():
+            self.mic_test_label.configure(text="Mikrofon jest już używany przez rozmowę - patrz pasek na dole.")
+            return
+        self._stop_mic_test()
+        try:
+            import numpy as np
+            from .voice import open_input
+
+            peak = [0.0]
+
+            def cb(indata, frames, time_info, status):
+                rms = float(np.sqrt(np.mean(np.square(indata))))
+                peak[0] = max(peak[0], rms)
+                self._on_ui(lambda: self.mic_test_bar.configure(value=min(1.0, rms * 12)))
+
+            stream, _rate = open_input(cb, self._mic_device(), blocksize=1600)
+            stream.start()
+        except Exception as e:
+            from .voice import MIC_HELP, log_error
+
+            log_error(f"test mikrofonu: {type(e).__name__}: {e}")
+            self.mic_test_label.configure(text=f"Nie mogę otworzyć mikrofonu ({e}).")
+            self.log("Nie mogę otworzyć mikrofonu. " + MIC_HELP, "error")
+            return
+        self._mic_test_stream = stream
+        self.mic_test_label.configure(text="Mów teraz…")
+
+        def finish():
+            if self._mic_test_stream is not stream:
+                return
+            self._stop_mic_test()
+            if peak[0] < 0.0003:
+                msg = "Cisza - ten mikrofon nic nie przesyła. Wybierz inny z listy."
+            elif peak[0] < 0.02:
+                msg = "Bardzo cicho - mów bliżej albo wybierz inny mikrofon."
+            else:
+                msg = "Działa! Mikrofon dobrze cię słyszy."
+            self.mic_test_label.configure(text=msg)
+
+        self.root.after(5000, finish)
+
+    def _stop_mic_test(self):
+        stream, self._mic_test_stream = self._mic_test_stream, None
+        if stream:
+            try:
+                stream.stop()
+                stream.close()
+            except Exception:
+                pass
+        try:
+            self.mic_test_bar.configure(value=0)
+        except (tk.TclError, AttributeError):
+            pass
 
     def _stop_listener_if_unused(self):
         if not self.conversation and not self.dictating and self.listener:
@@ -989,6 +1175,9 @@ class App:
             self.speaker.say(text)
 
     def _update_status(self, listener_state: str | None = None):
+        if listener_state is not None:
+            self._listen_state = listener_state
+        listener_state = self._listen_state if (self.listener or listener_state == "off") else None
         parts = []
         if self.busy.is_set():
             parts.append("Pracuję…")
@@ -996,11 +1185,22 @@ class App:
             parts.append(f"⏺ Dyktowanie do „{self.note_path.stem if self.note_path else ''}”")
         if self.conversation:
             parts.append("🗣 Rozmowa włączona")
-        if listener_state == "thinking":
-            parts.append("rozpoznaję mowę…")
-        elif listener_state == "listening" and (self.conversation or self.dictating):
-            parts.append("słucham")
+        listening = bool(self.listener) and (self.conversation or self.dictating)
+        if listening:
+            parts.append({"loading": "ładuję rozpoznawanie mowy (za pierwszym razem pobiera ok. 500 MB)…",
+                          "hearing": "🔴 słyszę cię…",
+                          "thinking": "rozpoznaję mowę…",
+                          "listening": "🎙 słucham",
+                          "off": "mikrofon wyłączony"}.get(listener_state, "włączam mikrofon…"))
         self.status.configure(text="  ·  ".join(parts) or "Gotowy")
+        if listening and listener_state != "off":
+            if not self.level.winfo_ismapped():
+                self.level.pack(side="right", padx=(0, 28))
+                self.level_label.pack(side="right", padx=(0, 6))
+        elif self.level.winfo_ismapped():
+            self.level.pack_forget()
+            self.level_label.pack_forget()
+            self.level.configure(value=0)
         self._update_tiles()
 
     # =====================================================================
@@ -1032,6 +1232,7 @@ class App:
                 "Zamknąć?", "Zadania zaplanowane działają tylko, gdy aplikacja jest uruchomiona. Zamknąć mimo to?"):
             return
         self.save_note_now()
+        self._stop_mic_test()
         if self.listener:
             self.listener.stop()
         self.sched.stop()
