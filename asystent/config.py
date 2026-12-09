@@ -70,3 +70,5 @@ LANGUAGE = os.environ.get("ASYSTENT_JEZYK", "pl")
 WHISPER_DEVICE = os.environ.get("ASYSTENT_WHISPER_URZADZENIE", "cpu").strip().lower() or "cpu"
 # Wczytaj model AI do pamięci zaraz po starcie, żeby pierwsze polecenie było szybsze
 WARM_UP = _bool("ASYSTENT_ROZGRZEWKA", True)
+# Silnik rozpoznawania mowy: auto (Whisper, a gdy nie działa - Vosk), whisper albo vosk
+STT_ENGINE = os.environ.get("ASYSTENT_ROZPOZNAWANIE", "auto").strip().lower() or "auto"

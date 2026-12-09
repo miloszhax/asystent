@@ -124,7 +124,10 @@ class App:
         self._listen_state = None
         self._last_unclear = 0.0
         self._mic_test_stream = None
+        self._save_gain_job = None
         self.var_mic = tk.StringVar(value=self.prefs.get("mic") or MIC_DEFAULT)
+        self.var_gain = tk.DoubleVar(value=float(self.prefs.get("gain", 1.0)))
+        self._gain = self.var_gain.get()  # kopia dla wątku słuchania (zmiennych tkinter nie czytamy z wątków)
         stoper.krok("start Pythona i bibliotek")
 
         self._setup_fonts()
@@ -629,12 +632,20 @@ class App:
         self.mic_combo.bind("<<ComboboxSelected>>", lambda e: self._mic_changed())
         row = tk.Frame(s, bg=c["card"])
         row.pack(fill="x", padx=16, pady=(2, 12))
-        self.mic_test_label = tk.Label(row, text="Mów coś po kliknięciu „Sprawdź” - pasek powinien się ruszać. "
-                                                 "Jeśli stoi, wybierz inny mikrofon.",
+        self.mic_test_label = tk.Label(row, text="Kliknij „Sprawdź” i mów - pasek ma się ruszać.",
                                        bg=c["card"], fg=c["sub"], font=self.f_small, anchor="w")
         self.mic_test_label.pack(side="left")
         self.mic_test_bar = ttk.Progressbar(row, orient="horizontal", length=160, mode="determinate", maximum=1.0)
         self.mic_test_bar.pack(side="right")
+        row = tk.Frame(s, bg=c["card"])
+        row.pack(fill="x", padx=16, pady=(0, 12))
+        tk.Label(row, text="Czułość mikrofonu (podgłośnienie)", bg=c["card"], fg=c["text"],
+                 font=self.f_body).pack(side="left")
+        self.gain_label = tk.Label(row, text="", bg=c["card"], fg=c["sub"], font=self.f_body, width=5)
+        self.gain_label.pack(side="right")
+        ttk.Scale(row, from_=1, to=30, variable=self.var_gain, length=220,
+                  command=lambda v: self._gain_changed()).pack(side="right", padx=(0, 8))
+        self._gain_label_update()
 
         s = section("Bezpieczeństwo")
         switch(s, "Pytaj o zgodę przed każdym kliknięciem", self.var_supervise)
@@ -652,7 +663,8 @@ class App:
         config.CONFIRM_ALL_ACTIONS = self.var_supervise.get()
         self.prefs.update(speak=self.var_speak.get(), supervise=self.var_supervise.get(),
                           hide=self.var_hide.get(), log_conv=self.var_log_conv.get(), theme=self.var_theme.get(),
-                          mic="" if self.var_mic.get() == MIC_DEFAULT else self.var_mic.get())
+                          mic="" if self.var_mic.get() == MIC_DEFAULT else self.var_mic.get(),
+                          gain=round(self.var_gain.get(), 1))
         save_prefs(self.prefs)
 
     def _on_tk_error(self, exc, val, tb):
@@ -826,6 +838,7 @@ class App:
         if not self.recorder.recording:
             try:
                 self.recorder.device = self._mic_device()
+                self.recorder.gain = self._gain
                 self.recorder.start()
             except Exception as e:
                 self.log(f"Nie mogę włączyć mikrofonu: {e}", "error")
@@ -990,6 +1003,8 @@ class App:
             on_error=lambda t: self.log(t, "error"),
             on_heard=lambda t: self._on_ui(lambda: self._heard(t)),
             device=self._mic_device(),
+            on_progress=lambda t, chat=False: self._on_ui(lambda: self._speech_progress(t, chat)),
+            gain=lambda: self._gain,
         )
         holder.append(self.listener)
         self.listener.start()
@@ -1036,11 +1051,30 @@ class App:
             self._ensure_listener()
         self.log(f"Mikrofon: {self.var_mic.get()}", "info")
 
+    def _gain_label_update(self):
+        try:
+            self.gain_label.configure(text=f"x{self.var_gain.get():.0f}")
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _gain_changed(self):
+        self._gain = float(self.var_gain.get())
+        self._gain_label_update()
+        if self._save_gain_job:
+            self.root.after_cancel(self._save_gain_job)
+        self._save_gain_job = self.root.after(600, self._prefs_changed)
+
     def _show_level(self, v: float):
         try:
             self.level.configure(value=v)
         except tk.TclError:
             pass
+
+    def _speech_progress(self, text: str, chat: bool):
+        self._load_text = text
+        if chat:
+            self.log(text, "info")
+        self._update_status()
 
     def _heard(self, text: str):
         """Każda rozpoznana wypowiedź - pusta też, żeby było widać, że mikrofon działa."""
@@ -1059,14 +1093,15 @@ class App:
         self._stop_mic_test()
         try:
             import numpy as np
-            from .voice import open_input
+            from .voice import level, open_input
 
             peak = [0.0]
+            gain = self._gain
 
             def cb(indata, frames, time_info, status):
                 rms = float(np.sqrt(np.mean(np.square(indata))))
                 peak[0] = max(peak[0], rms)
-                self._on_ui(lambda: self.mic_test_bar.configure(value=min(1.0, rms * 12)))
+                self._on_ui(lambda: self.mic_test_bar.configure(value=level(min(1.0, rms * gain))))
 
             stream, _rate = open_input(cb, self._mic_device(), blocksize=1600)
             stream.start()
@@ -1084,10 +1119,19 @@ class App:
             if self._mic_test_stream is not stream:
                 return
             self._stop_mic_test()
+            loud = peak[0] * gain
             if peak[0] < 0.0003:
                 msg = "Cisza - ten mikrofon nic nie przesyła. Wybierz inny z listy."
-            elif peak[0] < 0.02:
-                msg = "Bardzo cicho - mów bliżej albo wybierz inny mikrofon."
+            elif loud < 0.08:
+                # automatycznie podgłaśniamy tak, żeby mowa miała dobrą głośność
+                new = max(1.0, min(30.0, round(0.15 / peak[0])))
+                if new <= gain:
+                    self.mic_test_label.configure(text="Nawet przy największej czułości jest cicho - wybierz inny "
+                                                       "mikrofon albo podgłośnij go w ustawieniach dźwięku Windows.")
+                    return
+                self.var_gain.set(new)
+                self._gain_changed()
+                msg = f"Było cicho - podgłośniłem mikrofon (czułość x{new:.0f}). Kliknij „Sprawdź” jeszcze raz."
             else:
                 msg = "Działa! Mikrofon dobrze cię słyszy."
             self.mic_test_label.configure(text=msg)
@@ -1187,7 +1231,7 @@ class App:
             parts.append("🗣 Rozmowa włączona")
         listening = bool(self.listener) and (self.conversation or self.dictating)
         if listening:
-            parts.append({"loading": "ładuję rozpoznawanie mowy (za pierwszym razem pobiera ok. 500 MB)…",
+            parts.append({"loading": getattr(self, "_load_text", "") or "ładuję rozpoznawanie mowy…",
                           "hearing": "🔴 słyszę cię…",
                           "thinking": "rozpoznaję mowę…",
                           "listening": "🎙 słucham",

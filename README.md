@@ -100,7 +100,7 @@ Przykłady:
 
 ## Gdy coś nie działa
 
-- **Asystent nie słyszy:** Ustawienia → Mikrofon → wybierz właściwy (nie Voicemod/wirtualny) i kliknij „Sprawdź (5 s)”. Podczas rozmowy na dole okna widać pasek głośności i stan: słucham / słyszę cię / rozpoznaję mowę. Błędy głosu zapisują się w `dane/logi/glos.txt`.
+- **Asystent nie słyszy:** Ustawienia → Mikrofon → wybierz właściwy (nie Voicemod/wirtualny) i kliknij „Sprawdź (5 s)”. Gdy jest cicho, test sam podniesie „Czułość mikrofonu” (suwak). Modele mowy zapisują się w `dane/modele` (w folderze asystenta, nie na dysku C); gdy Whisper nie działa, asystent sam przełącza się na zapasowy Vosk. Podczas rozmowy na dole okna widać pasek głośności i stan: słucham / słyszę cię / rozpoznaję mowę. Błędy głosu zapisują się w `dane/logi/glos.txt`.
 - **Wolny start:** czasy poszczególnych kroków są w `dane/logi/czasy_startu.txt`. Pakiety i model są sprawdzane w pełni tylko po aktualizacji, zmianie ustawień modelu albo raz na tydzień.
 
 ## Aktualizacje

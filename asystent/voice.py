@@ -9,6 +9,7 @@ import queue
 import re
 import threading
 import time
+from pathlib import Path
 
 from . import config
 
@@ -19,6 +20,7 @@ class Recorder:
     """Nagrywanie w trybie: start() ... stop() -> numpy array (float32, 16 kHz, mono)."""
 
     def __init__(self, device=None):
+        self.gain = 1.0
         self._chunks: list = []
         self._stream = None
         self.device = device
@@ -49,7 +51,7 @@ class Recorder:
         self._stream = None
         if not self._chunks:
             return None
-        return resample(np.concatenate(self._chunks, axis=0).flatten(), self._rate)
+        return apply_gain(resample(np.concatenate(self._chunks, axis=0).flatten(), self._rate), self.gain)
 
 
 # ---------------- mikrofon ----------------
@@ -110,6 +112,33 @@ def open_input(callback, device=None, blocksize: int = 0):
                               device=device, callback=callback), rate
 
 
+def level(rms: float) -> float:
+    """Głośność 0..1 w skali decybeli (jak w Windows) - cichy mikrofon też rusza paskiem."""
+    import math
+
+    if rms <= 0:
+        return 0.0
+    return max(0.0, min(1.0, (20 * math.log10(rms) + 60) / 54))
+
+
+def apply_gain(audio, gain: float):
+    if audio is None or gain == 1.0:
+        return audio
+    import numpy as np
+
+    return np.clip(audio * gain, -1.0, 1.0).astype("float32")
+
+
+def normalize(audio):
+    """Podgłaśnia całą wypowiedź do ok. 90% skali przed rozpoznawaniem (ciche mikrofony)."""
+    import numpy as np
+
+    peak = float(np.max(np.abs(audio))) if len(audio) else 0.0
+    if peak < 1e-4 or peak >= 0.5:
+        return audio
+    return (audio * (0.9 / peak)).astype("float32")
+
+
 def resample(audio, rate: int):
     if rate == SAMPLE_RATE or audio is None or not len(audio):
         return audio
@@ -120,31 +149,155 @@ def resample(audio, rate: int):
 
 
 # ---------------- rozpoznawanie mowy ----------------
+# Silniki: Whisper (faster-whisper, dokładniejszy) albo zapasowo Vosk (mały, ~50 MB, działa prawie wszędzie).
+# Modele trzymamy w folderze aplikacji (dane/modele), nie na dysku C.
 _model = None
+_engine = ""
 _model_lock = threading.Lock()
+MODELS_DIR = config.DATA_DIR / "modele"
+VOSK_MODEL = "vosk-model-small-pl-0.22"
+VOSK_URL = f"https://alphacephei.com/vosk/models/{VOSK_MODEL}.zip"
+VC_REDIST = "https://aka.ms/vs/17/release/vc_redist.x64.exe"
+
+
+class SpeechLoadError(Exception):
+    pass
 
 
 def model_loaded() -> bool:
     return _model is not None
 
 
-def load_model():
-    """Wczytuje Whispera (za pierwszym razem pobiera go z internetu). Na karcie graficznej tylko,
-    gdy ASYSTENT_WHISPER_URZADZENIE=cuda/auto - bez bibliotek CUDA kończyło się to cichym błędem."""
-    global _model
+def engine() -> str:
+    return _engine
+
+
+def _short(e: BaseException) -> str:
+    text = f"{type(e).__name__}: {e}".strip()
+    if "DLL load failed" in text or "dynamic library" in text or "WinError 126" in text:
+        text += f" (zainstaluj Microsoft Visual C++ Redistributable: {VC_REDIST})"
+    return text[:300]
+
+
+def _log_exc(prefix: str) -> None:
+    import traceback
+
+    log_error(prefix + "\n" + traceback.format_exc())
+
+
+def pip_install(pkg: str) -> bool:
+    """Doinstalowuje pakiet do środowiska asystenta (.venv). Wynik pip trafia do dane/logi/glos.txt."""
+    import subprocess
+    import sys
+
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        r = subprocess.run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "--prefer-binary",
+                            pkg], capture_output=True, text=True, timeout=900, creationflags=flags)
+    except Exception as e:
+        log_error(f"pip install {pkg}: {e}")
+        return False
+    if r.returncode != 0:
+        log_error(f"pip install {pkg} nie powiódł się:\n{(r.stdout or '')[-1500:]}\n{(r.stderr or '')[-1500:]}")
+    import importlib
+
+    importlib.invalidate_caches()
+    return r.returncode == 0
+
+
+def _import_or_install(module: str, pkg: str, progress):
+    import importlib
+
+    try:
+        return importlib.import_module(module)
+    except ImportError as e:
+        if not isinstance(e, ModuleNotFoundError) or (e.name or "").split(".")[0] != module:
+            raise  # pakiet jest, ale coś w nim nie działa (np. brak DLL) - pip nie pomoże
+    progress(f"Instaluję {pkg} (jednorazowo, kilka minut)…", True)
+    if not pip_install(pkg):
+        raise SpeechLoadError(f"nie udało się zainstalować {pkg} (szczegóły w dane/logi/glos.txt)")
+    return importlib.import_module(module)
+
+
+def _load_whisper(progress):
+    import os
+
+    os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+    fw = _import_or_install("faster_whisper", "faster-whisper", progress)
+    root = MODELS_DIR / "whisper"
+    root.mkdir(parents=True, exist_ok=True)
+    if not any(root.rglob("model.bin")):
+        progress(f"Pobieram model mowy Whisper „{config.WHISPER_MODEL}” (ok. 500 MB, tylko za pierwszym razem)…", True)
+    kw = dict(compute_type="int8", download_root=str(root))
+    try:
+        return fw.WhisperModel(config.WHISPER_MODEL, device=config.WHISPER_DEVICE, **kw)
+    except Exception:
+        if config.WHISPER_DEVICE == "cpu":
+            raise
+        return fw.WhisperModel(config.WHISPER_MODEL, device="cpu", **kw)
+
+
+def _download_vosk(progress) -> Path:
+    import urllib.request
+    import zipfile
+
+    target = MODELS_DIR / VOSK_MODEL
+    if (target / "am").exists() or (target / "conf").exists():
+        return target
+    MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = MODELS_DIR / (VOSK_MODEL + ".zip.part")
+    progress("Pobieram zapasowy model mowy Vosk (ok. 50 MB)…", True)
+    with urllib.request.urlopen(VOSK_URL, timeout=60) as r, tmp.open("wb") as f:
+        total = int(r.headers.get("Content-Length") or 0)
+        done, last = 0, -1
+        while True:
+            chunk = r.read(1 << 16)
+            if not chunk:
+                break
+            f.write(chunk)
+            done += len(chunk)
+            if total:
+                pct = done * 100 // total
+                if pct // 5 != last:
+                    last = pct // 5
+                    progress(f"Pobieram model mowy Vosk… {pct}%", False)
+    with zipfile.ZipFile(tmp) as z:
+        z.extractall(MODELS_DIR)
+    tmp.unlink(missing_ok=True)
+    return target
+
+
+def _load_vosk(progress):
+    vosk = _import_or_install("vosk", "vosk", progress)
+    try:
+        vosk.SetLogLevel(-1)
+    except Exception:
+        pass
+    return vosk.Model(str(_download_vosk(progress)))
+
+
+def load_model(progress=None):
+    """Wczytuje rozpoznawanie mowy. progress(tekst, do_czatu) dostaje komunikaty o instalacji/pobieraniu.
+    Najpierw Whisper; jeśli się nie da - Vosk. Gdy oba zawiodą: SpeechLoadError z prawdziwymi przyczynami."""
+    global _model, _engine
+    progress = progress or (lambda text, chat=False: None)
     with _model_lock:
         if _model is not None:
             return _model
-        from faster_whisper import WhisperModel
-
-        device = config.WHISPER_DEVICE
-        try:
-            _model = WhisperModel(config.WHISPER_MODEL, device=device, compute_type="int8")
-        except Exception:
-            if device == "cpu":
-                raise
-            _model = WhisperModel(config.WHISPER_MODEL, device="cpu", compute_type="int8")
-        return _model
+        errors = []
+        order = {"whisper": ["whisper"], "vosk": ["vosk"]}.get(config.STT_ENGINE, ["whisper", "vosk"])
+        for name in order:
+            try:
+                _model = _load_whisper(progress) if name == "whisper" else _load_vosk(progress)
+                _engine = name
+                log_error(f"rozpoznawanie mowy: {name} gotowe")
+                return _model
+            except Exception as e:
+                _log_exc(f"{name} nie działa:")
+                errors.append(f"{name.capitalize()}: {_short(e)}")
+                if name == "whisper" and len(order) > 1:
+                    progress(f"Whisper nie działa ({_short(e)}). Próbuję zapasowego silnika Vosk…", True)
+        raise SpeechLoadError(" | ".join(errors))
 
 
 def transcribe(audio) -> str:
@@ -152,7 +305,17 @@ def transcribe(audio) -> str:
     if audio is None or len(audio) < SAMPLE_RATE * 0.3:
         return ""
     model = load_model()
+    audio = normalize(audio)
     with _model_lock:
+        if _engine == "vosk":
+            import json
+
+            import numpy as np
+            from vosk import KaldiRecognizer
+
+            rec = KaldiRecognizer(model, SAMPLE_RATE)
+            rec.AcceptWaveform((np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes())
+            return json.loads(rec.FinalResult()).get("text", "").strip()
         segments, _info = model.transcribe(audio, language=config.LANGUAGE, vad_filter=True, beam_size=5)
         return " ".join(s.text.strip() for s in segments).strip()
 
@@ -240,17 +403,23 @@ class Segmenter:
         self.active = False
 
     def threshold(self) -> float:
-        return max(0.005, (self.noise or 0.003) * 3.0)
+        return max(0.003, (self.noise or 0.002) * 3.0)
 
     def feed(self, block):
         """Zwraca gotową wypowiedź (numpy array) albo None."""
         import numpy as np
 
         rms = float(np.sqrt(np.mean(np.square(block)))) if len(block) else 0.0
+        if not self.active:
+            # poziom szumu tła: szybko w dół, bardzo powoli w górę (głośne tło też się "nauczy")
+            if self.noise is None:
+                self.noise = rms
+            elif rms < self.noise:
+                self.noise = 0.7 * self.noise + 0.3 * rms
+            else:
+                self.noise = 0.995 * self.noise + 0.005 * rms
         loud = rms > self.threshold()
         if not self.active:
-            if not loud:  # uczymy się szumu tylko w ciszy
-                self.noise = rms if self.noise is None else 0.95 * self.noise + 0.05 * rms
             self.pre.append(block)
             if len(self.pre) > self.pre_blocks:
                 self.pre.pop(0)
@@ -281,7 +450,7 @@ class ContinuousListener(threading.Thread):
     """
 
     def __init__(self, on_text, is_paused, on_state=None, on_level=None, on_error=None, on_heard=None,
-                 device=None):
+                 device=None, on_progress=None, gain=None):
         super().__init__(daemon=True, name="listener")
         self.on_text = on_text
         self.is_paused = is_paused
@@ -290,6 +459,8 @@ class ContinuousListener(threading.Thread):
         self.on_error = on_error or (lambda t: None)
         self.on_heard = on_heard or (lambda t: None)  # każdy rozpoznany tekst, także odrzucony
         self.device = device
+        self.on_progress = on_progress or (lambda text, chat=False: None)
+        self.gain = gain or (lambda: 1.0)  # wzmocnienie (suwak "Czułość mikrofonu"), czytane na bieżąco
         self._stop = threading.Event()
         self._q: queue.Queue = queue.Queue()
 
@@ -313,11 +484,15 @@ class ContinuousListener(threading.Thread):
 
         if not model_loaded():
             self.on_state("loading")
+
+            def progress(text, chat=False):
+                self.on_progress(text, chat)
+
             try:
-                load_model()
+                load_model(progress)
             except Exception as e:
-                self._error("Nie udało się wczytać rozpoznawania mowy (Whisper). Pierwsze uruchomienie pobiera "
-                            "ok. 500 MB - sprawdź internet i spróbuj ponownie.", e)
+                self._error(f"Nie udało się uruchomić rozpoznawania mowy. Przyczyna: {e}. "
+                            "Szczegóły: dane/logi/glos.txt (wyślij ten plik, jeśli nie wiesz, co dalej).", e)
                 return
         if self._stop.is_set():
             return
@@ -344,12 +519,14 @@ class ContinuousListener(threading.Thread):
                         warned_silence = True
                         self._error("Mikrofon nie przesyła dźwięku. " + MIC_HELP)
                     continue
-                data = resample(data, rate)
+                raw = resample(data, rate)
+                raw_rms = float(np.sqrt(np.mean(np.square(raw)))) if len(raw) else 0.0
+                data = apply_gain(raw, float(self.gain()))
                 rms = float(np.sqrt(np.mean(np.square(data)))) if len(data) else 0.0
-                peak = max(peak, rms)
+                peak = max(peak, raw_rms)
                 n += 1
                 if n % 3 == 0:
-                    self.on_level(min(1.0, rms * 12))
+                    self.on_level(level(rms))
                 if not warned_silence and time.monotonic() - start > 6 and peak < 0.0003:
                     warned_silence = True
                     self._error("Mikrofon daje samą ciszę - Windows może blokować dostęp albo wybrany jest "
